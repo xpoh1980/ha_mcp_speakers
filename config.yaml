@@ -45,6 +45,8 @@ options:
   ma_url: "http://192.168.100.5:8095"
   ma_token: ""
   lastfm_api_key: ""
+  ma_favorite_profile: "Дом"
+  ma_sync_interval_seconds: 300
 schema:
   ha_url: str
   ha_token: str?
@@ -55,3 +57,5 @@ schema:
   ma_url: str?
   ma_token: password?
   lastfm_api_key: password?
+  ma_favorite_profile: str?
+  ma_sync_interval_seconds: int(0,3600)?

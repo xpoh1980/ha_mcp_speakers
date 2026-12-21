@@ -137,27 +137,27 @@ def test_init_db_profiles_and_schema(tmp_path):
             conn.close()
         assert ver == we.SCHEMA_VERSION
         assert mode.lower() == "wal"
-        assert {"profiles", "feedback", "artist_weights", "playlists", "playlist_items", "settings", "wave_sessions"}.issubset(tables)
+        assert {"profiles", "feedback", "artist_weights", "playlists", "playlist_items", "settings", "wave_sessions", "ma_favorites_sync"}.issubset(tables)
     finally:
         eng.close()
 
 
 def test_migration_creates_atomic_backup_and_is_idempotent(tmp_path, monkeypatch):
     db_path = tmp_path / "wave.db"
-    # Simulate an older v1 DB upgrading to v2.
+    # Simulate an older v2 DB upgrading to v3.
     eng1 = _make_engine(tmp_path, ma=_offline_ma())
     eng1.create_playlist("Дом", "Legacy Playlist")
     eng1.close()
 
-    monkeypatch.setattr(we, "SCHEMA_VERSION", 2)
+    monkeypatch.setattr(we, "SCHEMA_VERSION", 3)
     eng2 = we.WaveEngine(db_path=str(db_path), options_path=str(tmp_path / "missing.json"), ma_client=_offline_ma())
     try:
-        bak = tmp_path / "wave.db.bak-v1"
+        bak = tmp_path / "wave.db.bak-v2"
         assert bak.is_file()
         assert eng2.list_playlists("Дом")[0]["name"] == "Legacy Playlist"
         conn = sqlite3.connect(str(db_path))
         try:
-            assert conn.execute("PRAGMA user_version").fetchone()[0] == 2
+            assert conn.execute("PRAGMA user_version").fetchone()[0] == 3
         finally:
             conn.close()
     finally:
@@ -1029,3 +1029,532 @@ def test_ma_plugin_manifest_thinness_and_negative_cache(monkeypatch):
         await prov.unload()
 
     asyncio.run(_run())
+
+
+def test_ma_favorites_pull_sync_pagination_dedup_unfavorite_and_protection(tmp_path):
+    state = {
+        "pages": {
+            0: [
+                {"item_id": "1", "media_type": "track", "name": "Creep", "uri": "library://track/1", "artists": [{"name": "Radiohead"}], "favorite": True},
+                {"item_id": "2", "media_type": "track", "name": "Peremen", "uri": "library://track/2", "artists": [{"name": "Kino"}], "favorite": True},
+            ],
+            2: [
+                # Duplicate across offset pagination should deduplicate cleanly
+                {"item_id": "2", "media_type": "track", "name": "Peremen", "uri": "library://track/2", "artists": [{"name": "Kino"}], "favorite": True},
+                {"item_id": "3", "media_type": "track", "name": "BadSong", "uri": "library://track/3", "artists": [{"name": "BadBand"}], "favorite": True},
+                {"item_id": "4", "media_type": "track", "name": "ManualLike", "uri": "library://track/4", "artists": [{"name": "ManualBand"}], "favorite": True},
+                {"item_id": "5", "media_type": "track", "name": "BadUri", "uri": "http://evil/x.mp3", "artists": [{"name": "SafeArt"}], "favorite": True},
+            ],
+            6: [],
+        },
+        "calls": [],
+    }
+
+    async def _connect(url):
+        def script(msg):
+            mid = msg["message_id"]
+            if msg["command"] == "auth":
+                return [{"message_id": mid, "result": {"authenticated": True}}]
+            if msg["command"] == "music/tracks/library_items":
+                args = msg.get("args") or {}
+                assert args.get("favorite") is True
+                off = int(args.get("offset") or 0)
+                lim = int(args.get("limit") or 2)
+                state["calls"].append((off, lim))
+                all_items = state["pages"].get(0, []) + state["pages"].get(2, [])
+                return [{"message_id": mid, "result": all_items[off:off + lim]}]
+            return [{"message_id": mid, "result": []}]
+        return _FakeWS(script)
+
+    ma = we.MusicAssistantClient(ws_connect=_connect, timeout=2.0)
+    eng = _make_engine(tmp_path, options={"ma_url": "http://192.168.100.5:8095", "ma_token": "tok"}, ma=ma)
+    try:
+        # Local explicit dislike and manual like must be protected.
+        eng.record_feedback("Дом", "dislike", "BadBand", "BadSong", sync_to_ma=False)
+        eng.record_feedback("Дом", "like", "ManualBand", "ManualLike", sync_to_ma=False)
+
+        res1 = eng.sync_ma_favorites(trigger="manual", limit=2)
+        assert res1["ok"] is True
+        assert res1["imported"] == 3  # Creep, Peremen, BadUri (with unsafe uri stripped)
+        assert res1["protected_dislikes"] == 1
+        assert res1["total_synced"] == 5
+
+        # Unsafe URI must NOT have been persisted into ma_favorites_sync.
+        conn = sqlite3.connect(eng.db_path)
+        try:
+            bad_uri_row = conn.execute("SELECT ma_uri FROM ma_favorites_sync WHERE artist = 'SafeArt'").fetchone()
+            assert bad_uri_row is not None and bad_uri_row[0] == ""
+        finally:
+            conn.close()
+
+        dom1 = [p for p in eng.list_profiles() if p["name"] == "Дом"][0]
+        # 1 manual like + 3 imported likes = 4; 1 dislike preserved.
+        assert dom1["stats"]["likes"] == 4
+        assert dom1["stats"]["dislikes"] == 1
+
+        # Second pull-sync is 100% idempotent (0 imported, 0 removed, weights unchanged).
+        res2 = eng.sync_ma_favorites(trigger="poll", limit=2)
+        assert res2["ok"] is True and res2["imported"] == 0 and res2["removed"] == 0
+        dom2 = [p for p in eng.list_profiles() if p["name"] == "Дом"][0]
+        assert dom2["stats"]["likes"] == 4
+
+        # Unfavorite Creep (auto-imported) and ManualLike (manual) in MA; keep Peremen & BadSong.
+        state["pages"][0] = [
+            {"item_id": "2", "media_type": "track", "name": "Peremen", "uri": "library://track/2", "artists": [{"name": "Kino"}], "favorite": True},
+        ]
+        state["pages"][2] = [
+            {"item_id": "3", "media_type": "track", "name": "BadSong", "uri": "library://track/3", "artists": [{"name": "BadBand"}], "favorite": True},
+        ]
+        res3 = eng.sync_ma_favorites(trigger="poll", limit=2)
+        assert res3["ok"] is True and res3["removed"] == 3  # Creep, ManualLike, BadUri
+
+        dom3 = [p for p in eng.list_profiles() if p["name"] == "Дом"][0]
+        # Creep & BadUri auto-likes removed (4 -> 2); ManualLike and BadSong dislike untouched!
+        assert dom3["stats"]["likes"] == 2
+        assert dom3["stats"]["dislikes"] == 1
+        top_names = {a["artist"]: a["weight"] for a in dom3["top_artists"]}
+        assert "Radiohead" not in top_names  # +2.0 rolled back to 0.0
+        assert top_names["ManualBand"] == 2.0
+    finally:
+        eng.close()
+
+
+def test_ma_favorites_truncation_empty_restart_and_broken_filter_guards(tmp_path):
+    items = [
+        {"item_id": "1", "media_type": "track", "name": "T1", "uri": "library://track/1", "artists": [{"name": "A1"}], "favorite": True},
+        {"item_id": "2", "media_type": "track", "name": "T2", "uri": "library://track/2", "artists": [{"name": "A2"}], "favorite": True},
+    ]
+    mode = {"kind": "normal"}
+
+    class _MockMA:
+        def set_event_handler(self, cb):
+            pass
+
+        def close(self):
+            pass
+
+        def get_library_tracks(self, ma_url, token, favorite=True, limit=100, offset=0):
+            if mode["kind"] == "broken_filter":
+                return [{"item_id": "9", "media_type": "track", "name": "Nope", "uri": "library://track/9", "artists": [{"name": "X"}], "favorite": False}]
+            if mode["kind"] == "empty":
+                return []
+            if mode["kind"] == "huge":
+                # Always return a full page to trigger max_pages cap
+                return [
+                    {"item_id": str(offset + i), "media_type": "track", "name": f"H{offset+i}", "uri": f"library://track/{offset+i}", "artists": [{"name": "HA"}], "favorite": True}
+                    for i in range(limit)
+                ]
+            return items[offset:offset + limit]
+
+    # 1) Initial seed
+    eng = _make_engine(tmp_path, options={"ma_url": "http://192.168.100.5:8095", "ma_token": "tok"}, ma=_MockMA())
+    try:
+        r0 = eng.sync_ma_favorites(limit=10)
+        assert r0["ok"] is True and r0["imported"] == 2
+
+        # 2) Broken filter aborts cleanly without importing or removing anything.
+        mode["kind"] = "broken_filter"
+        rb = eng.sync_ma_favorites(limit=10)
+        assert rb["ok"] is False and rb["status"] == "ma_favorite_filter_ignored"
+        assert eng.get_ma_sync_status()["total_synced"] == 2
+
+        # 3) Truncation guard: hitting max_pages sets incomplete=True and does NOT remove T1/T2.
+        mode["kind"] = "huge"
+        rt = eng.sync_ma_favorites(limit=2, max_pages=1)
+        assert rt["ok"] is True and rt["incomplete"] is True and rt["removed"] == 0
+        assert eng.get_ma_sync_status()["incomplete"] is True
+        assert eng.get_ma_sync_status()["total_synced"] == 4  # T1, T2 kept + H0, H1 added
+
+        # 4) Empty sync #1 holds deletion and persists consecutive_empty=1 across restart.
+        mode["kind"] = "empty"
+        re1 = eng.sync_ma_favorites(limit=10)
+        assert re1["ok"] is True and re1["empty_held"] is True and re1["removed"] == 0
+        assert eng.get_ma_sync_status()["total_synced"] == 4
+    finally:
+        eng.close()
+
+    # Restart engine on same DB: second consecutive empty sync confirms deletion.
+    eng2 = _make_engine(tmp_path, options={"ma_url": "http://192.168.100.5:8095", "ma_token": "tok"}, ma=_MockMA())
+    try:
+        re2 = eng2.sync_ma_favorites(limit=10)
+        assert re2["ok"] is True and re2["removed"] == 4
+        assert eng2.get_ma_sync_status()["total_synced"] == 0
+    finally:
+        eng2.close()
+
+
+def test_ma_favorites_realtime_event_invalidation_and_single_reader(tmp_path):
+    sync_calls = {"n": 0}
+    ws_holder = []
+
+    async def _connect(url):
+        def script(msg):
+            mid = msg["message_id"]
+            if msg["command"] == "auth":
+                return [{"message_id": mid, "result": {"authenticated": True}}]
+            if msg["command"] == "music/tracks/library_items":
+                sync_calls["n"] += 1
+                return [{"message_id": mid, "result": [
+                    {"item_id": "42", "media_type": "track", "name": "LiveTrack", "uri": "library://track/42", "artists": [{"name": "LiveArtist"}], "favorite": True}
+                ]}]
+            return [{"message_id": mid, "result": []}]
+
+        ws = _FakeWS(script)
+        ws_holder.append(ws)
+        return ws
+
+    ma = we.MusicAssistantClient(ws_connect=_connect, timeout=2.0)
+    eng = _make_engine(
+        tmp_path,
+        options={"ma_url": "http://192.168.100.5:8095", "ma_token": "tok", "ma_sync_interval_seconds": 0},
+        ma=ma,
+    )
+    eng._sync_debounce_seconds = 0.05
+    try:
+        eng.start_ma_sync()
+        deadline = __import__("time").monotonic() + 3.0
+        while sync_calls["n"] < 1 and __import__("time").monotonic() < deadline:
+            __import__("time").sleep(0.02)
+        assert sync_calls["n"] == 1
+        assert len(ws_holder) == 1
+
+        ws = ws_holder[0]
+        loop = ma._worker._loop
+        # Unrelated play_count update (no 'favorite' key) MUST NOT trigger pull-sync.
+        loop.call_soon_threadsafe(ws._queue.put_nowait, json.dumps({
+            "event": "media_item_updated",
+            "object_id": "library://track/42",
+            "data": {"media_type": "track", "uri": "library://track/42", "play_count": 5},
+        }))
+        # Non-track update MUST NOT trigger pull-sync.
+        loop.call_soon_threadsafe(ws._queue.put_nowait, json.dumps({
+            "event": "media_item_updated",
+            "object_id": "library://album/1",
+            "data": {"media_type": "album", "favorite": True},
+        }))
+        __import__("time").sleep(0.15)
+        assert sync_calls["n"] == 1
+
+        # MA 2.11 multi-user broadcast (favorite: None) MUST trigger debounced pull-sync.
+        loop.call_soon_threadsafe(ws._queue.put_nowait, json.dumps({
+            "event": "media_item_updated",
+            "object_id": "library://track/42",
+            "data": {"media_type": "track", "uri": "library://track/42", "favorite": None},
+        }))
+        deadline = __import__("time").monotonic() + 3.0
+        while sync_calls["n"] < 2 and __import__("time").monotonic() < deadline:
+            __import__("time").sleep(0.02)
+        assert sync_calls["n"] == 2
+        dom = [p for p in eng.list_profiles() if p["name"] == "Дом"][0]
+        assert dom["stats"]["likes"] == 1
+    finally:
+        eng.close()
+
+
+def test_ma_reverse_favorite_best_effort_and_no_double_like(tmp_path):
+    added = []
+    lib_items = []
+
+    class _MockMA:
+        def set_event_handler(self, cb):
+            pass
+
+        def close(self):
+            pass
+
+        def search_track(self, ma_url, token, artist, track, limit=5):
+            return {"uri": "library://track/55", "artist": artist, "track": track, "provider": "library"}
+
+        def add_favorite(self, ma_url, token, uri):
+            added.append(uri)
+            lib_items.append({
+                "item_id": "55",
+                "media_type": "track",
+                "name": "Karma Police",
+                "uri": uri,
+                "artists": [{"name": "Radiohead"}],
+                "favorite": True,
+            })
+
+        def get_library_tracks(self, ma_url, token, favorite=True, limit=100, offset=0):
+            return lib_items[offset:offset + limit]
+
+    eng = _make_engine(tmp_path, options={"ma_url": "http://192.168.100.5:8095", "ma_token": "tok"}, ma=_MockMA())
+    try:
+        res = eng.record_feedback("Дом", "like", "Radiohead", "Karma Police", sync_to_ma=True)
+        assert res["ok"] is True
+        assert res["ma_favorite_sync"] == "skipped"  # reverse worker not started yet
+
+        assert eng._push_favorite_to_ma("Radiohead", "Karma Police") is True
+        assert added == ["library://track/55"]
+
+        # Subsequent pull-sync MUST NOT double-count the manual/voice like!
+        sync_res = eng.sync_ma_favorites()
+        assert sync_res["ok"] is True and sync_res["imported"] == 0
+        dom = [p for p in eng.list_profiles() if p["name"] == "Дом"][0]
+        assert dom["stats"]["likes"] == 1
+        assert dom["top_artists"][0]["weight"] == 2.0
+    finally:
+        eng.close()
+
+
+def test_ma_sync_settings_origin_mismatch_and_panel_endpoint(tmp_path, monkeypatch):
+    class _MockMA:
+        def set_event_handler(self, cb):
+            pass
+
+        def reset(self):
+            pass
+
+        def close(self):
+            pass
+
+        def get_players(self, ma_url, token):
+            return []
+
+        def get_library_tracks(self, ma_url, token, favorite=True, limit=100, offset=0):
+            return [{"item_id": "7", "media_type": "track", "name": "Song", "uri": "library://track/7", "artists": [{"name": "Art"}], "favorite": True}]
+
+    eng = _make_engine(tmp_path, options={"ma_url": "http://192.168.100.5:8095", "ma_token": "tok"}, ma=_MockMA())
+    monkeypatch.setattr(panel, "get_wave_engine", lambda: eng)
+    panel._rate_buckets.clear()
+
+    srv = panel.PanelServer(("127.0.0.1", 0), panel.Handler)
+    port = srv.server_address[1]
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{port}"
+    try:
+        # Settings validation for ma_favorite_profile and ma_sync_interval_seconds.
+        upd = eng.update_settings({"ma_favorite_profile": "Виталий", "ma_sync_interval_seconds": 60})
+        assert upd["ma_favorite_profile"] == "Виталий"
+        assert upd["ma_sync_interval_seconds"] == 60
+        assert eng.update_settings({"ma_sync_interval_seconds": 0})["ma_sync_interval_seconds"] == 0
+        with pytest.raises(ValueError):
+            eng.update_settings({"ma_favorite_profile": "Несуществующий"})
+        with pytest.raises(ValueError):
+            eng.update_settings({"ma_sync_interval_seconds": 10})
+        with pytest.raises(ValueError):
+            eng.update_settings({"ma_sync_interval_seconds": True})
+        with pytest.raises(ValueError):
+            eng.update_settings({"ma_sync_interval_seconds": 300.9})
+        with pytest.raises(ValueError):
+            eng.update_settings({"ma_sync_interval_seconds": "60"})
+        with pytest.raises(ValueError):
+            eng.update_settings({"ma_sync_interval_seconds": -1})
+
+        # Panel endpoint sync_favorites + status includes ma_sync.
+        code, _, _ = _http_req(base, "POST", "/api/wave/sync_favorites", body=b"{}", content_type="text/plain")
+        assert code == 400
+        code, _, raw = _http_req(base, "POST", "/api/wave/sync_favorites", body={})
+        assert code == 200
+        sres = json.loads(raw)
+        assert sres["ok"] is True and sres["target_profile"] == "Виталий" and sres["imported"] == 1
+
+        code, _, raw = _http_req(base, "GET", "/api/wave/status")
+        assert code == 200
+        st = json.loads(raw)
+        assert st["ma_sync"]["resolved_profile"] == "Виталий"
+        assert st["ma_sync"]["total_synced"] == 1
+
+        # Origin mismatch blocks sync completely and returns HTTP 503 via panel.
+        conn = sqlite3.connect(eng.db_path)
+        conn.execute("UPDATE settings SET value = 'http://evil.local:8095' WHERE key = 'ma_token_origin'")
+        conn.commit()
+        conn.close()
+        blocked = eng.sync_ma_favorites()
+        assert blocked["ok"] is False and blocked["status"] == "token_origin_mismatch"
+        code, _, raw_b = _http_req(base, "POST", "/api/wave/sync_favorites", body={})
+        assert code == 503 and json.loads(raw_b)["status"] == "token_origin_mismatch"
+
+        # Restore matching origin and verify rate limit (10/min) on /api/wave/sync_favorites.
+        conn = sqlite3.connect(eng.db_path)
+        conn.execute("UPDATE settings SET value = 'http://192.168.100.5:8095' WHERE key = 'ma_token_origin'")
+        conn.commit()
+        conn.close()
+        panel._rate_buckets.clear()
+        codes = [_http_req(base, "POST", "/api/wave/sync_favorites", body={})[0] for _ in range(11)]
+        assert codes[:10] == [200] * 10
+        assert codes[10] == 429
+
+        # Concurrent sync returns HTTP 409 already_running.
+        panel._rate_buckets.clear()
+        assert eng._sync_lock.acquire(blocking=False) is True
+        try:
+            code_c, _, raw_c = _http_req(base, "POST", "/api/wave/sync_favorites", body={})
+            assert code_c == 409 and json.loads(raw_c)["status"] == "already_running"
+        finally:
+            eng._sync_lock.release()
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        eng.close()
+
+
+def test_ma_favorites_clamped_weight_rollback_and_profile_switch(tmp_path):
+    lib = [{"item_id": "1", "media_type": "track", "name": "Hit", "uri": "library://track/1", "artists": [{"name": "MaxArt"}], "favorite": True}]
+
+    class _MockMA:
+        def set_event_handler(self, cb):
+            pass
+
+        def close(self):
+            pass
+
+        def get_library_tracks(self, ma_url, token, favorite=True, limit=100, offset=0):
+            return lib[offset:offset + limit]
+
+    eng = _make_engine(tmp_path, options={"ma_url": "http://192.168.100.5:8095", "ma_token": "tok"}, ma=_MockMA())
+    try:
+        # Push MaxArt to WEIGHT_MAX (10.0) via manual likes.
+        for i in range(5):
+            r = eng.record_feedback("Дом", "like", "MaxArt", f"Manual {i}", sync_to_ma=False)
+        assert r["artist_weight"] == we.WEIGHT_MAX
+
+        # Import Hit while already clamped at 10.0 -> actual weight_delta must be 0.0.
+        r_imp = eng.sync_ma_favorites()
+        assert r_imp["ok"] is True and r_imp["imported"] == 1
+        conn = sqlite3.connect(eng.db_path)
+        try:
+            delta = conn.execute("SELECT weight_delta FROM ma_favorites_sync WHERE artist = 'MaxArt'").fetchone()[0]
+            assert delta == 0.0
+        finally:
+            conn.close()
+
+        # Unfavorite Hit (2 consecutive empties) -> weight MUST remain 10.0, NOT drop to 8.0!
+        lib.clear()
+        eng.sync_ma_favorites()
+        eng.sync_ma_favorites()
+        dom = [p for p in eng.list_profiles() if p["name"] == "Дом"][0]
+        assert dict((a["artist"], a["weight"]) for a in dom["top_artists"])["MaxArt"] == we.WEIGHT_MAX
+
+        # Profile switch keeps previous profile's synced likes isolated.
+        lib.append({"item_id": "2", "media_type": "track", "name": "Other", "uri": "library://track/2", "artists": [{"name": "OtherArt"}], "favorite": True})
+        eng.update_settings({"ma_favorite_profile": "Алёна"})
+        eng.sync_ma_favorites()
+        assert eng.get_ma_sync_status()["resolved_profile"] == "Алёна"
+        assert eng.get_ma_sync_status()["total_synced"] == 1
+        alena = [p for p in eng.list_profiles() if p["name"] == "Алёна"][0]
+        assert alena["stats"]["likes"] == 1
+        dom_after = [p for p in eng.list_profiles() if p["name"] == "Дом"][0]
+        assert dom_after["stats"]["likes"] == 5
+    finally:
+        eng.close()
+
+
+def test_ma_worker_concurrent_rpc_bad_frame_and_disconnect(tmp_path):
+    ws_holder = []
+
+    async def _connect(url):
+        def script(msg):
+            mid = msg["message_id"]
+            if msg["command"] == "slow_echo":
+                return []  # Answered explicitly out-of-order by test
+            return [{"message_id": mid, "result": None}]
+
+        ws = _FakeWS(script)
+        ws_holder.append(ws)
+        return ws
+
+    ma = we.MusicAssistantClient(ws_connect=_connect, timeout=2.0)
+    try:
+        # Establish connection with initial call
+        assert ma.call("http://192.168.100.5:8095", "", "ping") is None
+        ws = ws_holder[0]
+        loop = ma._worker._loop
+
+        # Garbage JSON frame must be ignored without killing connection.
+        loop.call_soon_threadsafe(ws._queue.put_nowait, "not-json{{{")
+        assert ma.call("http://192.168.100.5:8095", "", "ping2") is None
+
+        # Fire 2 concurrent RPCs and answer in reverse order.
+        results = {}
+        def _run(idx):
+            results[idx] = ma.call("http://192.168.100.5:8095", "", "slow_echo", {"idx": idx})
+
+        t1 = threading.Thread(target=_run, args=(1,))
+        t2 = threading.Thread(target=_run, args=(2,))
+        t1.start()
+        t2.start()
+        deadline = __import__("time").monotonic() + 2.0
+        while len([m for m in ws.sent if m["command"] == "slow_echo"]) < 2 and __import__("time").monotonic() < deadline:
+            __import__("time").sleep(0.01)
+        sent_slow = [m for m in ws.sent if m["command"] == "slow_echo"]
+        assert len(sent_slow) == 2
+        for m in reversed(sent_slow):
+            loop.call_soon_threadsafe(ws._queue.put_nowait, json.dumps({"message_id": m["message_id"], "result": m["args"]["idx"] * 10}))
+        t1.join(timeout=2.0)
+        t2.join(timeout=2.0)
+        assert results == {1: 10, 2: 20}
+
+        # Disconnect during in-flight RPC fails pending future promptly.
+        err_box = {}
+        def _hung():
+            try:
+                ma.call("http://192.168.100.5:8095", "", "slow_echo", {"idx": 99})
+            except we.MusicAssistantError as exc:
+                err_box["status"] = exc.status
+
+        t3 = threading.Thread(target=_hung)
+        t3.start()
+        __import__("time").sleep(0.05)
+        loop.call_soon_threadsafe(lambda: ma._worker._reader_task.cancel())
+        # Trigger reader close cleanly
+        fut_close = __import__("asyncio").run_coroutine_threadsafe(ma._worker._close_ws(), loop)
+        fut_close.result(timeout=2.0)
+        t3.join(timeout=2.0)
+        assert not t3.is_alive()
+        assert err_box.get("status") == "offline"
+    finally:
+        ma.close()
+
+
+def test_ma_events_added_deleted_malformed_close_debounce_and_push_safety(tmp_path):
+    # 1) _is_ma_track_event handles added, deleted, and malformed payloads safely.
+    assert we._is_ma_track_event("media_item_added", {"media_type": "track", "uri": "library://track/1"}) is True
+    assert we._is_ma_track_event("media_item_deleted", None, "library://track/1") is True
+    assert we._is_ma_track_event("media_item_deleted", {}, "") is False
+    assert we._is_ma_track_event("media_item_deleted", None, "") is False
+    assert we._is_ma_track_event("media_item_updated", {"media_type": "track", "play_count": 3}) is False
+
+    # 2) close() during active debounce shuts down cleanly and quickly; offline/unsafe push never raises or breaks local like.
+    class _OfflinePushMA:
+        def __init__(self):
+            self.added = []
+
+        def set_event_handler(self, cb):
+            pass
+
+        def close(self):
+            pass
+
+        def is_connected(self):
+            return False
+
+        def get_library_tracks(self, ma_url, token, favorite=True, limit=100, offset=0):
+            raise we.MusicAssistantError("offline", "down")
+
+        def search_track(self, ma_url, token, artist, track, limit=5):
+            return {"uri": "http://evil/bad.mp3", "artist": artist, "track": track}
+
+        def add_favorite(self, ma_url, token, uri):
+            self.added.append(uri)
+
+    mock_ma = _OfflinePushMA()
+    eng = _make_engine(tmp_path, options={"ma_url": "http://192.168.100.5:8095", "ma_token": "tok"}, ma=mock_ma)
+    eng._sync_debounce_seconds = 10.0
+    eng.start_ma_sync()
+    __import__("time").sleep(0.05)
+    eng._on_ma_event({"event": "media_item_added", "object_id": "library://track/1", "data": {"media_type": "track"}})
+    t0 = __import__("time").monotonic()
+    eng.close()
+    assert __import__("time").monotonic() - t0 < 2.0
+
+    # Unsafe search URI must never be sent to add_favorite, and local like stays intact.
+    eng2 = _make_engine(tmp_path, options={"ma_url": "http://192.168.100.5:8095", "ma_token": "tok"}, ma=mock_ma)
+    try:
+        r = eng2.record_feedback("Дом", "like", "Artist", "UnsafeTrack", sync_to_ma=True)
+        assert r["ok"] is True
+        assert eng2._push_favorite_to_ma("Artist", "UnsafeTrack") is False
+        assert mock_ma.added == []
+    finally:
+        eng2.close()

@@ -621,6 +621,7 @@ HTML_PAGE = """<!doctype html>
           <strong style="font-size:15px">Моя волна</strong>
           <span class="status-pill" id="wMaPill">MA: проверка...</span>
           <span class="status-pill ok" id="wLfmPill">Подбор: Deezer + ListenBrainz</span>
+          <span class="status-pill" id="wFavSyncPill">Избранное MA: —</span>
         </div>
         <span class="hint" id="wStatsLine" style="margin:0"></span>
       </div>
@@ -654,6 +655,7 @@ HTML_PAGE = """<!doctype html>
         <button onclick="waveFeedback('like')">👍 Лайк</button>
         <button class="danger" onclick="waveFeedback('dislike')">👎 Дизлайк</button>
         <button onclick="waveAddCurrentToPlaylist()">+ В выбранный плейлист</button>
+        <button id="wSyncFavBtn" onclick="waveSyncFavorites()">↻ Синхронизировать ❤️</button>
       </div>
       <div id="wToast" class="toast"></div>
     </div>
@@ -682,6 +684,16 @@ HTML_PAGE = """<!doctype html>
         <label>Last.fm API Key <span class="hint">(необязательно; по умолчанию работают Deezer + ListenBrainz)</span> <span id="wCfgLfmStatus" class="hint"></span></label>
         <input id="wCfgLfmKey" type="password" placeholder="Можно оставить пустым — новые ключи Last.fm требуют Pro">
         <div class="hint">Без ключа автоматически используются бесплатные Deezer Public API и ListenBrainz/MusicBrainz.</div>
+        <div class="row">
+          <div>
+            <label>Профиль для избранного MA (❤️)</label>
+            <select id="wCfgFavProfile"></select>
+          </div>
+          <div>
+            <label>Интервал синхр. MA, сек (0 = realtime)</label>
+            <input id="wCfgSyncInterval" type="number" min="0" max="3600" value="300">
+          </div>
+        </div>
         <div class="btn-row">
           <button class="primary" onclick="waveSaveSettings()">💾 Сохранить настройки</button>
           <button onclick="waveClearToken()">Очистить MA Token</button>
@@ -1069,6 +1081,38 @@ function updateWavePills(st) {
     lfmPill.textContent = 'Подбор: Deezer + ListenBrainz (без ключей)';
     lfmPill.className = 'status-pill ok';
   }
+  const favPill = document.getElementById('wFavSyncPill');
+  const sync = st.ma_sync || {};
+  const tgt = sync.resolved_profile || sync.target_profile || 'Дом';
+  const total = sync.total_synced || 0;
+  if (sync.incomplete) {
+    favPill.textContent = `❤️ MA → ${tgt}: ${total} (неполная синхр.)`;
+    favPill.className = 'status-pill warn';
+  } else if (sync.last_error) {
+    favPill.textContent = `❤️ MA → ${tgt}: ${total} (${sync.last_error})`;
+    favPill.className = 'status-pill err';
+  } else if (sync.last_sync_at) {
+    const t = String(sync.last_sync_at).slice(11, 16);
+    favPill.textContent = `❤️ MA → ${tgt}: ${total} (${t})`;
+    favPill.className = 'status-pill ok';
+  } else {
+    favPill.textContent = `❤️ MA → ${tgt}: ${total}`;
+    favPill.className = 'status-pill';
+  }
+}
+
+function renderWaveFavProfiles(selected) {
+  const sel = document.getElementById('wCfgFavProfile');
+  clearChildren(sel);
+  const profiles = waveState.profiles || [];
+  profiles.forEach(p => {
+    const opt = document.createElement('option');
+    opt.value = p.name;
+    opt.textContent = p.name;
+    sel.appendChild(opt);
+  });
+  const exists = profiles.some(p => p.name === selected);
+  sel.value = exists ? selected : (profiles[0] ? profiles[0].name : '');
 }
 
 async function waveRefresh() {
@@ -1083,11 +1127,13 @@ async function waveRefresh() {
     renderWavePlayers();
     renderWaveProfiles();
     renderWaveSelectedProfile();
+    renderWaveFavProfiles(cfg.ma_favorite_profile || 'Дом');
     document.getElementById('wCfgMaUrl').value = cfg.ma_url || '';
     document.getElementById('wCfgMaTokenStatus').textContent = cfg.has_ma_token
       ? (cfg.ma_token_origin_matches ? '(сохранён)' : '(сброшен: сменился URL)')
       : '(не задан)';
     document.getElementById('wCfgLfmStatus').textContent = cfg.has_lastfm_api_key ? '(сохранён)' : '(не задан)';
+    document.getElementById('wCfgSyncInterval').value = (cfg.ma_sync_interval_seconds ?? 300);
     await waveLoadPlaylists();
   } catch (e) {
     wToast(e.message, false);
@@ -1300,10 +1346,44 @@ async function waveFeedback(action) {
   }
 }
 
+async function waveSyncFavorites() {
+  const btn = document.getElementById('wSyncFavBtn');
+  if (btn) btn.disabled = true;
+  try {
+    const res = await api('/api/wave/sync_favorites', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({})
+    });
+    if (res.ok) {
+      wToast(`Синхронизация ❤️ → ${res.target_profile}: +${res.imported || 0}, -${res.removed || 0}, всего ${res.total_synced || 0}` + (res.error ? ` (${res.error})` : ''), !res.incomplete);
+    } else {
+      wToast(res.error || 'Ошибка синхронизации избранного MA', false);
+    }
+    await waveRefresh();
+  } catch (e) {
+    wToast(e.message, false);
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
 async function waveSaveSettings() {
   try {
+    const rawInterval = document.getElementById('wCfgSyncInterval').value.trim();
+    let syncInterval = 300;
+    if (rawInterval !== '') {
+      const iv = Number(rawInterval);
+      if (!Number.isFinite(iv) || !Number.isInteger(iv) || iv < 0 || iv > 3600 || (iv !== 0 && iv < 30)) {
+        wToast('Интервал синхр.: 0 или целое число от 30 до 3600 сек', false);
+        return;
+      }
+      syncInterval = iv;
+    }
     const payload = {
       ma_url: document.getElementById('wCfgMaUrl').value.trim(),
+      ma_favorite_profile: document.getElementById('wCfgFavProfile').value,
+      ma_sync_interval_seconds: syncInterval,
     };
     const tok = document.getElementById('wCfgMaToken').value.trim();
     const lfm = document.getElementById('wCfgLfmKey').value.trim();
@@ -1361,27 +1441,49 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, format, *args):
         pass
 
-    def _json(self, code, data):
+    def _json(self, code, data, close=False):
         body = json.dumps(data, ensure_ascii=False).encode("utf-8")
         self.send_response(code)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Cache-Control", "no-store")
         self.send_header("Content-Length", str(len(body)))
+        if close or self.close_connection:
+            self.send_header("Connection", "close")
         self.end_headers()
         self.wfile.write(body)
 
+    def _drain_request_body(self, content_length, cap=MAX_BODY_BYTES + 65536):
+        """Drain a bounded prefix so closing after 400 does not trigger TCP RST on Windows loopback."""
+        remaining = min(max(int(content_length), 0), cap)
+        while remaining > 0:
+            try:
+                chunk = self.rfile.read(min(65536, remaining))
+            except OSError:
+                break
+            if not chunk:
+                break
+            remaining -= len(chunk)
+
     def _read_json(self, require_json_ct=False):
-        if require_json_ct:
-            ct = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
-            if ct != "application/json":
-                raise ValueError("Требуется Content-Type: application/json")
         raw_len = self.headers.get("Content-Length") or "0"
         try:
             length = int(raw_len)
         except ValueError:
+            self.close_connection = True
             raise ValueError("Некорректный Content-Length")
-        if length < 0 or length > MAX_BODY_BYTES:
+        if length < 0:
+            self.close_connection = True
+            raise ValueError("Некорректный Content-Length")
+        if require_json_ct:
+            ct = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+            if ct != "application/json":
+                self._drain_request_body(length)
+                self.close_connection = True
+                raise ValueError("Требуется Content-Type: application/json")
+        if length > MAX_BODY_BYTES:
+            self._drain_request_body(length)
+            self.close_connection = True
             raise ValueError("Размер запроса превышает 64 KB")
         if not length:
             return {}
@@ -1469,6 +1571,18 @@ class Handler(BaseHTTPRequestHandler):
                 mood=body.get("mood") or "",
             )
             return self._json(200, res)
+        if path == "/api/wave/sync_favorites":
+            if not _check_rate_limit(f"sync:{ip}", 10, 60.0):
+                return self._json(429, {"error": "Слишком много запросов синхронизации"})
+            self._read_json(require_json_ct=True)
+            res = eng.sync_ma_favorites(trigger="manual")
+            if res.get("ok"):
+                http_code = 200
+            elif res.get("status") == "already_running":
+                http_code = 409
+            else:
+                http_code = 503
+            return self._json(http_code, res)
         if path == "/api/wave/playlists":
             body = self._read_json(require_json_ct=True)
             res = eng.create_playlist(
@@ -1657,6 +1771,7 @@ if __name__ == "__main__":
     signal.signal(signal.SIGINT, _on_term)
     port = int(os.environ.get("PORT", "8099"))
     print(f"Quasar Bridge Panel listening on 0.0.0.0:{port}", flush=True)
+    get_wave_engine().start_ma_sync()
     srv = PanelServer(("0.0.0.0", port), Handler)
     try:
         srv.serve_forever()

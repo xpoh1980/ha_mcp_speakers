@@ -26,7 +26,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
-from typing import Any, Coroutine, Optional
+from typing import Any, Callable, Coroutine, Optional
 
 try:
     import websockets
@@ -46,9 +46,17 @@ LISTENBRAINZ_SIMILAR_ALGO = (
 )
 HTTP_USER_AGENT = "ha_mcp_speakers/1.2.1 (https://github.com/xpoh1980/ha_mcp_speakers)"
 _MBID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 DEFAULT_PROFILES = ("Виталий", "Алёна", "Макс", "Таня", "Дом")
+DEFAULT_MA_FAVORITE_PROFILE = "Дом"
+DEFAULT_MA_SYNC_INTERVAL_SECONDS = 300
+MIN_MA_SYNC_INTERVAL_SECONDS = 30
+MAX_MA_SYNC_INTERVAL_SECONDS = 3600
+MA_FAV_PAGE_LIMIT = 100
+MA_FAV_MAX_PAGES = 500
+MA_SYNC_DEBOUNCE_SECONDS = 1.5
+MA_REVERSE_QUEUE_MAX = 64
 ALLOWED_FEEDBACK_ACTIONS = ("like", "dislike", "skip", "play")
 WEIGHT_DELTAS = {
     "like": 2.0,
@@ -112,10 +120,11 @@ def _sanitize_error(exc: Any, secrets: tuple[str, ...] = ()) -> str:
     if raw:
         raw = re.sub(r"https?://\S+", "[url]", raw)
         raw = re.sub(r"(?i)(api_key|token|authorization)=([^&\s\"']+)", r"\1=[redacted]", raw)
+        raw = re.sub(r"(?i)bearer\s+[A-Za-z0-9._\-]+", "Bearer [redacted]", raw)
         for sec in secrets:
             if sec and len(sec) >= 4:
                 raw = raw.replace(sec, "[redacted]")
-        raw = raw.replace("\r", " ").replace("\n", " ").strip()[:160]
+        raw = re.sub(r"[\x00-\x1f\x7f]+", " ", raw).strip()[:160]
         if raw:
             msg = f"{msg}: {raw}"
     return msg
@@ -655,18 +664,96 @@ def _ws_is_closed(ws: Any) -> bool:
     return False
 
 
-class _MAWorker:
-    """Single background asyncio loop owning a persistent Music Assistant WS connection."""
+def _extract_ma_track(item: Any) -> Optional[dict[str, Any]]:
+    """Safely extract normalized track metadata from a Music Assistant payload."""
+    if not isinstance(item, dict):
+        return None
+    mtype = item.get("media_type")
+    if mtype is not None and str(mtype).strip().lower() != "track":
+        return None
+    track = _clean_text(item.get("name"))
+    artists = item.get("artists")
+    a_names: list[str] = []
+    if isinstance(artists, list):
+        for a in artists:
+            name = _clean_text(a.get("name") if isinstance(a, dict) else a)
+            if name:
+                a_names.append(name)
+    elif isinstance(artists, dict):
+        name = _clean_text(artists.get("name"))
+        if name:
+            a_names.append(name)
+    if not a_names:
+        for alt_key in ("artist", "artist_str"):
+            alt = _clean_text(item.get(alt_key))
+            if alt:
+                a_names.append(alt)
+                break
+    artist = a_names[0] if a_names else ""
+    if not artist or not track:
+        return None
+    raw_uri = _clean_text(item.get("uri"), 512)
+    uri = raw_uri if is_safe_ma_uri(raw_uri) else ""
+    item_id = _clean_text(item.get("item_id"), 120)
+    fav = item.get("favorite")
+    if not isinstance(fav, bool):
+        fav = None
+    return {
+        "artist": artist,
+        "track": track,
+        "track_key": make_track_key(artist, track),
+        "uri": uri,
+        "item_id": item_id,
+        "favorite": fav,
+    }
 
-    def __init__(self, ws_connect: Any = None, timeout: float = MA_WS_TIMEOUT_SECONDS) -> None:
+
+def _is_ma_track_event(event_name: str, data: Any, object_id: str = "") -> bool:
+    """Return True if a MA WS event could affect track favorites."""
+    if event_name not in ("media_item_updated", "media_item_added", "media_item_deleted"):
+        return False
+    if isinstance(data, dict):
+        mtype = data.get("media_type")
+        if mtype is not None:
+            if str(mtype).strip().lower() != "track":
+                return False
+        else:
+            ref = f"{data.get('uri') or ''} {object_id or ''}".lower()
+            if "://track/" not in ref and ":track:" not in ref:
+                return False
+        # Ignore high-frequency play_count / metadata updates that do not carry favorite state.
+        if event_name == "media_item_updated" and "favorite" not in data:
+            return False
+        return True
+    ref = str(object_id or "").lower()
+    return event_name == "media_item_deleted" and ("://track/" in ref or ":track:" in ref)
+
+
+class _MAWorker:
+    """Single background asyncio loop owning a persistent Music Assistant WS connection.
+
+    Uses a single reader task per active connection so RPC responses and unsolicited
+    MA events are demultiplexed without concurrent ws.recv() calls.
+    """
+
+    def __init__(
+        self,
+        ws_connect: Any = None,
+        timeout: float = MA_WS_TIMEOUT_SECONDS,
+        event_handler: Optional[Callable[[dict[str, Any]], None]] = None,
+    ) -> None:
         self._ws_connect = ws_connect
         self._timeout = timeout
+        self._event_handler = event_handler
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._thread: Optional[threading.Thread] = None
         self._lock = threading.Lock()
         self._state_lock = threading.RLock()
-        self._cmd_lock: Optional[asyncio.Lock] = None
+        self._conn_lock: Optional[asyncio.Lock] = None
+        self._send_lock: Optional[asyncio.Lock] = None
         self._ws: Any = None
+        self._reader_task: Optional[asyncio.Task[Any]] = None
+        self._pending: dict[str, asyncio.Future[dict[str, Any]]] = {}
         self._conn_key: Optional[tuple[str, str]] = None
         self._authenticated: bool = False
         self._fail_count = 0
@@ -674,6 +761,25 @@ class _MAWorker:
         self._last_error = ""
         self._last_status = "unknown"
         self._stopping = False
+
+    def set_event_handler(self, handler: Optional[Callable[[dict[str, Any]], None]]) -> None:
+        with self._state_lock:
+            self._event_handler = handler
+
+    def is_connected(self) -> bool:
+        with self._state_lock:
+            ws = self._ws
+        return ws is not None and not _ws_is_closed(ws)
+
+    def _dispatch_event(self, msg: dict[str, Any]) -> None:
+        with self._state_lock:
+            handler = self._event_handler
+        if handler is None:
+            return
+        try:
+            handler(msg)
+        except Exception:
+            pass
 
     def _ensure_loop(self) -> asyncio.AbstractEventLoop:
         with self._lock:
@@ -685,7 +791,8 @@ class _MAWorker:
 
             def _runner() -> None:
                 asyncio.set_event_loop(loop)
-                self._cmd_lock = asyncio.Lock()
+                self._conn_lock = asyncio.Lock()
+                self._send_lock = asyncio.Lock()
                 ready.set()
                 try:
                     loop.run_forever()
@@ -740,18 +847,76 @@ class _MAWorker:
             self._loop = None
             self._thread = None
 
-    async def _close_ws(self) -> None:
+    def _fail_all_pending(self, exc: Exception) -> None:
+        pending = list(self._pending.values())
+        self._pending.clear()
+        for fut in pending:
+            if not fut.done():
+                fut.set_exception(exc)
+
+    async def _close_ws(self, target_ws: Any = None) -> None:
+        if target_ws is not None and self._ws is not target_ws:
+            return
         ws = self._ws
+        reader = self._reader_task
         self._ws = None
+        self._reader_task = None
         self._conn_key = None
         self._authenticated = False
+        cur_task = asyncio.current_task()
+        if reader is not None and reader is not cur_task and not reader.done():
+            reader.cancel()
+            try:
+                await asyncio.wait_for(asyncio.gather(reader, return_exceptions=True), timeout=2.0)
+            except Exception:
+                pass
+        self._fail_all_pending(ConnectionError("MA WS closed"))
         if ws is not None:
             try:
                 await asyncio.wait_for(ws.close(), timeout=2.0)
             except Exception:
                 pass
 
+    async def _reader_loop(self, ws: Any) -> None:
+        disconnect_exc: Optional[Exception] = None
+        try:
+            while not self._stopping:
+                raw = await ws.recv()
+                if isinstance(raw, bytes):
+                    raw = raw.decode("utf-8", errors="replace")
+                try:
+                    msg = json.loads(raw)
+                except ValueError:
+                    continue
+                if not isinstance(msg, dict):
+                    continue
+                msg_id = msg.get("message_id")
+                if msg_id is not None:
+                    fut = self._pending.pop(str(msg_id), None)
+                    if fut is not None:
+                        if not fut.done():
+                            fut.set_result(msg)
+                        continue
+                if "event" in msg:
+                    self._dispatch_event(msg)
+        except asyncio.CancelledError:
+            return
+        except Exception as exc:
+            disconnect_exc = exc
+        finally:
+            if self._ws is ws:
+                self._ws = None
+                self._conn_key = None
+                self._authenticated = False
+                self._reader_task = None
+                err_obj = disconnect_exc or ConnectionError("MA WS disconnected")
+                self._fail_all_pending(err_obj)
+                await self._safe_close_obj(ws)
+                if not self._stopping:
+                    self._dispatch_event({"event": "_ws_disconnected"})
+
     async def _recv_for_id(self, ws: Any, message_id: str) -> dict[str, Any]:
+        """Auth-phase single-consumer read before _reader_loop is started."""
         deadline = time.monotonic() + self._timeout
         while True:
             remaining = deadline - time.monotonic()
@@ -763,7 +928,7 @@ class _MAWorker:
             msg = json.loads(raw)
             if not isinstance(msg, dict):
                 continue
-            # Skip unsolicited event frames that don't match our message_id.
+            # Skip unsolicited event frames before auth completes.
             if msg.get("message_id") == message_id:
                 return msg
 
@@ -774,7 +939,7 @@ class _MAWorker:
                 raise MusicAssistantError("missing_dependency", "Пакет websockets не установлен")
             connector = websockets.connect
 
-        kwargs: dict[str, Any] = {"max_size": 16 * 1024 * 1024}
+        kwargs: dict[str, Any] = {"max_size": 10 * 1024 * 1024}
         try:
             ws = await asyncio.wait_for(
                 connector(ws_url, open_timeout=self._timeout, close_timeout=2.0, **kwargs),
@@ -812,6 +977,7 @@ class _MAWorker:
         self._ws = ws
         self._conn_key = (ws_url, token)
         self._authenticated = authenticated
+        self._reader_task = asyncio.get_running_loop().create_task(self._reader_loop(ws))
         return ws
 
     async def _safe_close_obj(self, ws: Any) -> None:
@@ -830,55 +996,73 @@ class _MAWorker:
 
         ws_url = http_url_to_ws(ma_url)
         conn_key = (ws_url, token)
-        if self._cmd_lock is None:
-            self._cmd_lock = asyncio.Lock()
+        if self._conn_lock is None:
+            self._conn_lock = asyncio.Lock()
+        if self._send_lock is None:
+            self._send_lock = asyncio.Lock()
 
-        async with self._cmd_lock:
-            try:
+        msg_id = uuid.uuid4().hex[:12]
+        frame: dict[str, Any] = {"message_id": msg_id, "command": command}
+        if args:
+            frame["args"] = args
+        loop = asyncio.get_running_loop()
+        ws: Any = None
+        fut: Optional[asyncio.Future[dict[str, Any]]] = None
+
+        try:
+            async with self._conn_lock:
                 if self._ws is None or _ws_is_closed(self._ws) or self._conn_key != conn_key:
                     await self._close_ws()
                     await self._connect_and_auth(ws_url, token)
+                ws = self._ws
+                if len(self._pending) >= 256:
+                    await self._close_ws(target_ws=ws)
+                    raise MusicAssistantError("offline", "Слишком много ожидающих запросов MA")
+                fut = loop.create_future()
+                self._pending[msg_id] = fut
 
-                msg_id = uuid.uuid4().hex[:12]
-                frame: dict[str, Any] = {"message_id": msg_id, "command": command}
-                if args:
-                    frame["args"] = args
-                await asyncio.wait_for(self._ws.send(json.dumps(frame)), timeout=self._timeout)
-                resp = await self._recv_for_id(self._ws, msg_id)
+            async with self._send_lock:
+                await asyncio.wait_for(ws.send(json.dumps(frame)), timeout=self._timeout)
 
-                if resp.get("error_code") is not None:
-                    code = resp.get("error_code")
-                    if code == 20:
-                        with self._state_lock:
-                            self._last_status = "auth_required"
-                            self._last_error = "Нужен токен Music Assistant"
-                            self._fail_count = 0
-                            self._cb_open_until = 0.0
-                        raise MusicAssistantError(
-                            "auth_required",
-                            "Нужен токен Music Assistant (Settings → Profile → Security → Long-Lived Access Token)",
-                        )
-                    raise MusicAssistantError("ma_error", f"Ошибка MA API (код {code})")
+            resp = await asyncio.wait_for(fut, timeout=self._timeout)
 
-                with self._state_lock:
-                    self._fail_count = 0
-                    self._cb_open_until = 0.0
-                    self._last_status = "connected"
-                    self._last_error = ""
-                return resp.get("result")
-            except MusicAssistantError as exc:
-                if exc.status in ("auth_required", "auth_error"):
+            if resp.get("error_code") is not None:
+                code = resp.get("error_code")
+                if code == 20:
+                    await self._close_ws(target_ws=ws)
                     with self._state_lock:
-                        self._last_status = exc.status
-                        self._last_error = exc.message
-                    raise
-                self._record_failure(exc.status, exc.message)
+                        self._last_status = "auth_required"
+                        self._last_error = "Нужен токен Music Assistant"
+                        self._fail_count = 0
+                        self._cb_open_until = 0.0
+                    raise MusicAssistantError(
+                        "auth_required",
+                        "Нужен токен Music Assistant (Settings → Profile → Security → Long-Lived Access Token)",
+                    )
+                raise MusicAssistantError("ma_error", f"Ошибка MA API (код {code})")
+
+            with self._state_lock:
+                self._fail_count = 0
+                self._cb_open_until = 0.0
+                self._last_status = "connected"
+                self._last_error = ""
+            return resp.get("result")
+        except MusicAssistantError as exc:
+            if exc.status in ("auth_required", "auth_error"):
+                with self._state_lock:
+                    self._last_status = exc.status
+                    self._last_error = exc.message
                 raise
-            except Exception as exc:
-                await self._close_ws()
-                err = _sanitize_error(exc, (token,))
-                msg = self._record_failure("offline", f"MA недоступен: {err}")
-                raise MusicAssistantError("offline", msg) from exc
+            self._record_failure(exc.status, exc.message)
+            raise
+        except Exception as exc:
+            if ws is not None:
+                await self._close_ws(target_ws=ws)
+            err = _sanitize_error(exc, (token,))
+            msg = self._record_failure("offline", f"MA недоступен: {err}")
+            raise MusicAssistantError("offline", msg) from exc
+        finally:
+            self._pending.pop(msg_id, None)
 
     def _record_failure(self, status: str, message: str) -> str:
         with self._state_lock:
@@ -993,6 +1177,41 @@ class MusicAssistantClient:
     def next_track(self, ma_url: str, token: str, queue_id: str) -> Any:
         return self.call(ma_url, token, "player_queues/next", {"queue_id": queue_id})
 
+    def get_library_tracks(
+        self,
+        ma_url: str,
+        token: str,
+        favorite: Optional[bool] = True,
+        limit: int = MA_FAV_PAGE_LIMIT,
+        offset: int = 0,
+    ) -> list[dict[str, Any]]:
+        args: dict[str, Any] = {
+            "limit": min(max(int(limit), 1), 250),
+            "offset": max(int(offset), 0),
+            "order_by": "sort_name",
+        }
+        if favorite is not None:
+            args["favorite"] = bool(favorite)
+        result = self.call(ma_url, token, "music/tracks/library_items", args)
+        if isinstance(result, dict):
+            items = result.get("items")
+        else:
+            items = result
+        if not isinstance(items, list):
+            return []
+        return [it for it in items if isinstance(it, dict)]
+
+    def add_favorite(self, ma_url: str, token: str, uri: str) -> Any:
+        if not is_safe_ma_uri(uri):
+            raise MusicAssistantError("invalid_uri", "Недопустимый URI медиа")
+        return self.call(ma_url, token, "music/favorites/add_item", {"item": uri})
+
+    def set_event_handler(self, handler: Optional[Callable[[dict[str, Any]], None]]) -> None:
+        self._worker.set_event_handler(handler)
+
+    def is_connected(self) -> bool:
+        return self._worker.is_connected()
+
     def reset(self) -> None:
         self._worker.reset_connection()
 
@@ -1015,6 +1234,8 @@ class WaveEngine:
         rng: Optional[random.Random] = None,
         deezer_client: Optional[DeezerClient] = None,
         listenbrainz_client: Optional[ListenBrainzClient] = None,
+        auto_start_sync: bool = False,
+        sync_debounce_seconds: float = MA_SYNC_DEBOUNCE_SECONDS,
     ) -> None:
         self.db_path = db_path or os.environ.get("WAVE_DB_PATH") or DEFAULT_DB_PATH
         self.options_path = options_path or os.environ.get("HA_OPTIONS_PATH") or DEFAULT_OPTIONS_PATH
@@ -1025,7 +1246,24 @@ class WaveEngine:
         self._fixed_rng = rng
         self._rng_local = threading.local()
         self._lock = threading.RLock()
+        self._sync_lock = threading.Lock()
+        self._sync_state_lock = threading.Lock()
+        self._sync_stop = threading.Event()
+        self._sync_trigger = threading.Event()
+        self._sync_thread: Optional[threading.Thread] = None
+        self._sync_debounce_seconds = max(0.0, float(sync_debounce_seconds))
+        self._sync_running = False
+        self._last_ws_event_at = ""
+        self._reverse_enabled = False
+        self._reverse_stop = threading.Event()
+        self._reverse_cond = threading.Condition()
+        self._reverse_pending: OrderedDict[str, tuple[str, str]] = OrderedDict()
+        self._reverse_thread: Optional[threading.Thread] = None
         self._init_db()
+        if hasattr(self.ma, "set_event_handler"):
+            self.ma.set_event_handler(self._on_ma_event)
+        if auto_start_sync:
+            self.start_ma_sync()
 
     def _get_rng(self) -> random.Random:
         if self._fixed_rng is not None:
@@ -1097,16 +1335,25 @@ class WaveEngine:
             "ma_url": DEFAULT_MA_URL,
             "ma_token": "",
             "lastfm_api_key": "",
+            "ma_favorite_profile": DEFAULT_MA_FAVORITE_PROFILE,
+            "ma_sync_interval_seconds": str(DEFAULT_MA_SYNC_INTERVAL_SECONDS),
         }
         if self.options_path and os.path.isfile(self.options_path):
             try:
                 with open(self.options_path, "r", encoding="utf-8") as f:
                     raw = json.load(f)
                 if isinstance(raw, dict):
-                    for k in ("ma_url", "ma_token", "lastfm_api_key"):
+                    for k in ("ma_url", "ma_token", "lastfm_api_key", "ma_favorite_profile"):
                         val = _clean_text(raw.get(k), MAX_SETTING_LEN)
                         if val:
                             defaults[k] = val
+                    if "ma_sync_interval_seconds" in raw and raw["ma_sync_interval_seconds"] is not None:
+                        try:
+                            iv = int(raw["ma_sync_interval_seconds"])
+                            if iv == 0 or (MIN_MA_SYNC_INTERVAL_SECONDS <= iv <= MAX_MA_SYNC_INTERVAL_SECONDS):
+                                defaults["ma_sync_interval_seconds"] = str(iv)
+                        except (TypeError, ValueError):
+                            pass
             except Exception:
                 pass
         return defaults
@@ -1232,6 +1479,29 @@ class WaveEngine:
                         )
                         """
                     )
+                    c.execute(
+                        """
+                        CREATE TABLE IF NOT EXISTS ma_favorites_sync (
+                            profile_id INTEGER NOT NULL,
+                            track_key TEXT NOT NULL,
+                            artist TEXT NOT NULL,
+                            track TEXT NOT NULL,
+                            ma_uri TEXT NOT NULL DEFAULT '',
+                            ma_item_id TEXT NOT NULL DEFAULT '',
+                            feedback_id INTEGER,
+                            weight_delta REAL NOT NULL DEFAULT 0.0,
+                            active INTEGER NOT NULL DEFAULT 1,
+                            updated_at TEXT NOT NULL,
+                            PRIMARY KEY (profile_id, track_key),
+                            FOREIGN KEY (profile_id) REFERENCES profiles(id) ON DELETE CASCADE,
+                            FOREIGN KEY (feedback_id) REFERENCES feedback(id) ON DELETE SET NULL
+                        )
+                        """
+                    )
+                    cols = {r[1] for r in c.execute("PRAGMA table_info(ma_favorites_sync)").fetchall()}
+                    if "weight_delta" not in cols:
+                        c.execute("ALTER TABLE ma_favorites_sync ADD COLUMN weight_delta REAL NOT NULL DEFAULT 0.0")
+                    c.execute("CREATE INDEX IF NOT EXISTS idx_ma_fav_uri ON ma_favorites_sync(profile_id, ma_uri)")
                     for name in DEFAULT_PROFILES:
                         c.execute(
                             "INSERT OR IGNORE INTO profiles (name, created_at) VALUES (?, ?)",
@@ -1243,11 +1513,23 @@ class WaveEngine:
                     if not ma_ok:
                         ma_norm = DEFAULT_MA_URL
                         _, _, ma_origin = validate_ma_url(ma_norm)
+                    fav_profile = opts.get("ma_favorite_profile") or DEFAULT_MA_FAVORITE_PROFILE
+                    if not c.execute("SELECT 1 FROM profiles WHERE lower(name) = lower(?)", (fav_profile,)).fetchone():
+                        fav_profile = DEFAULT_MA_FAVORITE_PROFILE
                     seed_settings = {
                         "ma_url": ma_norm,
                         "ma_token": opts["ma_token"],
                         "ma_token_origin": ma_origin if opts["ma_token"] else "",
                         "lastfm_api_key": opts["lastfm_api_key"],
+                        "ma_favorite_profile": fav_profile,
+                        "ma_sync_interval_seconds": opts.get("ma_sync_interval_seconds") or str(DEFAULT_MA_SYNC_INTERVAL_SECONDS),
+                        "ma_sync_consecutive_empty": "0",
+                        "ma_sync_incomplete": "0",
+                        "ma_sync_last_at": "",
+                        "ma_sync_last_imported": "0",
+                        "ma_sync_last_removed": "0",
+                        "ma_sync_last_skipped": "0",
+                        "ma_sync_last_error": "",
                     }
                     for k, v in seed_settings.items():
                         c.execute(
@@ -1262,7 +1544,10 @@ class WaveEngine:
                 os.umask(old_umask)
 
     def close(self) -> None:
+        self.stop_ma_sync()
         try:
+            if hasattr(self.ma, "set_event_handler"):
+                self.ma.set_event_handler(None)
             self.ma.close()
         finally:
             try:
@@ -1277,6 +1562,16 @@ class WaveEngine:
     # ------------------------------------------------------------------
     # Settings (single DB truth with origin pinning for ma_token)
     # ------------------------------------------------------------------
+    @staticmethod
+    def _parse_sync_interval(raw: Any, fallback: int = DEFAULT_MA_SYNC_INTERVAL_SECONDS) -> int:
+        try:
+            val = int(raw)
+        except (TypeError, ValueError):
+            return fallback
+        if val == 0 or (MIN_MA_SYNC_INTERVAL_SECONDS <= val <= MAX_MA_SYNC_INTERVAL_SECONDS):
+            return val
+        return fallback
+
     def _get_raw_settings(self) -> dict[str, str]:
         def _read(c: sqlite3.Connection) -> dict[str, str]:
             rows = c.execute("SELECT key, value FROM settings").fetchall()
@@ -1295,6 +1590,15 @@ class WaveEngine:
             "ma_token": data.get("ma_token") or "",
             "ma_token_origin": data.get("ma_token_origin") or "",
             "lastfm_api_key": data.get("lastfm_api_key") or "",
+            "ma_favorite_profile": data.get("ma_favorite_profile") or DEFAULT_MA_FAVORITE_PROFILE,
+            "ma_sync_interval_seconds": str(self._parse_sync_interval(data.get("ma_sync_interval_seconds"))),
+            "ma_sync_consecutive_empty": data.get("ma_sync_consecutive_empty") or "0",
+            "ma_sync_incomplete": data.get("ma_sync_incomplete") or "0",
+            "ma_sync_last_at": data.get("ma_sync_last_at") or "",
+            "ma_sync_last_imported": data.get("ma_sync_last_imported") or "0",
+            "ma_sync_last_removed": data.get("ma_sync_last_removed") or "0",
+            "ma_sync_last_skipped": data.get("ma_sync_last_skipped") or "0",
+            "ma_sync_last_error": data.get("ma_sync_last_error") or "",
         }
 
     def _effective_ma_token(self, cfg: dict[str, str]) -> str:
@@ -1316,6 +1620,8 @@ class WaveEngine:
             "has_ma_token": bool(cfg["ma_token"]),
             "ma_token_origin_matches": token_ok if cfg["ma_token"] else True,
             "has_lastfm_api_key": bool(cfg["lastfm_api_key"]),
+            "ma_favorite_profile": cfg["ma_favorite_profile"],
+            "ma_sync_interval_seconds": self._parse_sync_interval(cfg["ma_sync_interval_seconds"]),
         }
 
     def update_settings(self, payload: dict[str, Any]) -> dict[str, Any]:
@@ -1405,11 +1711,37 @@ class WaveEngine:
                     "ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at",
                     ("lastfm_api_key", new_key, now),
                 )
+
+            if "ma_favorite_profile" in payload and payload["ma_favorite_profile"] is not None:
+                raw_prof = _clean_text(payload["ma_favorite_profile"], 80)
+                prof = self._resolve_profile(c, raw_prof)
+                c.execute(
+                    "INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?) "
+                    "ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at",
+                    ("ma_favorite_profile", prof["name"], now),
+                )
+
+            if "ma_sync_interval_seconds" in payload and payload["ma_sync_interval_seconds"] is not None:
+                raw_iv = payload["ma_sync_interval_seconds"]
+                if isinstance(raw_iv, bool) or not isinstance(raw_iv, int):
+                    raise ValueError("Интервал синхронизации должен быть целым числом")
+                iv = raw_iv
+                if iv != 0 and not (MIN_MA_SYNC_INTERVAL_SECONDS <= iv <= MAX_MA_SYNC_INTERVAL_SECONDS):
+                    raise ValueError(
+                        f"Интервал синхронизации: 0 или {MIN_MA_SYNC_INTERVAL_SECONDS}..{MAX_MA_SYNC_INTERVAL_SECONDS} с"
+                    )
+                c.execute(
+                    "INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?) "
+                    "ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at",
+                    ("ma_sync_interval_seconds", str(iv), now),
+                )
             return {"token_cleared_by_origin": token_cleared_by_origin}
 
         meta = self._run_write(_write)
         if reset_ma:
             self.ma.reset()
+        if self._sync_running:
+            self._sync_trigger.set()
         res = self.get_public_settings()
         res["token_cleared_by_origin"] = bool(meta.get("token_cleared_by_origin"))
         return res
@@ -1489,6 +1821,7 @@ class WaveEngine:
         artist: str = "",
         track: str = "",
         mood: str = "",
+        sync_to_ma: bool = True,
     ) -> dict[str, Any]:
         act = normalize_key(action)
         if act not in ALLOWED_FEEDBACK_ACTIONS:
@@ -1546,7 +1879,528 @@ class WaveEngine:
                 "artist_weight": round(new_w, 2),
             }
 
-        return self._run_write(_write)
+        res = self._run_write(_write)
+        if act == "like" and sync_to_ma:
+            if self._enqueue_reverse_favorite(res["artist"], res["track"]):
+                res["ma_favorite_sync"] = "queued"
+            else:
+                res["ma_favorite_sync"] = "skipped"
+        return res
+
+    # ------------------------------------------------------------------
+    # Music Assistant favorites synchronization (MA -> wave.db + best-effort reverse)
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _set_settings_bulk(c: sqlite3.Connection, updates: dict[str, str], now: str) -> None:
+        for k, v in updates.items():
+            c.execute(
+                "INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at",
+                (k, str(v), now),
+            )
+
+    def _on_ma_event(self, msg: dict[str, Any]) -> None:
+        """Non-blocking callback invoked by _MAWorker._reader_loop (never performs RPC or DB I/O)."""
+        if not isinstance(msg, dict):
+            return
+        event_name = str(msg.get("event") or "")
+        if event_name == "_ws_disconnected":
+            if not self._sync_stop.is_set():
+                self._sync_trigger.set()
+            return
+        data = msg.get("data")
+        object_id = str(msg.get("object_id") or "")
+        if _is_ma_track_event(event_name, data, object_id):
+            with self._sync_state_lock:
+                self._last_ws_event_at = _utc_now()
+            self._sync_trigger.set()
+
+    def start_ma_sync(self) -> None:
+        """Start background MA favorites sync and best-effort reverse push workers."""
+        with self._sync_state_lock:
+            if self._sync_running:
+                return
+            self._sync_stop.clear()
+            self._reverse_stop.clear()
+            self._sync_trigger.clear()
+            self._sync_running = True
+            self._reverse_enabled = True
+            sync_th = threading.Thread(target=self._sync_worker_loop, name="wave-ma-fav-sync", daemon=True)
+            rev_th = threading.Thread(target=self._reverse_worker_loop, name="wave-ma-fav-push", daemon=True)
+            self._sync_thread = sync_th
+            self._reverse_thread = rev_th
+            sync_th.start()
+            rev_th.start()
+
+    def stop_ma_sync(self) -> None:
+        """Gracefully stop background MA favorites sync workers with bounded wait."""
+        self._sync_stop.set()
+        self._sync_trigger.set()
+        self._reverse_stop.set()
+        with self._reverse_cond:
+            self._reverse_cond.notify_all()
+        sync_th = self._sync_thread
+        rev_th = self._reverse_thread
+        with self._sync_state_lock:
+            self._sync_running = False
+            self._reverse_enabled = False
+            self._sync_thread = None
+            self._reverse_thread = None
+        if sync_th is not None and sync_th is not threading.current_thread():
+            sync_th.join(timeout=4.0)
+        if rev_th is not None and rev_th is not threading.current_thread():
+            rev_th.join(timeout=4.0)
+
+    def _enqueue_reverse_favorite(self, artist: str, track: str) -> bool:
+        with self._sync_state_lock:
+            enabled = self._reverse_enabled
+        if not enabled or self._reverse_stop.is_set():
+            return False
+        t_key = make_track_key(artist, track)
+        with self._reverse_cond:
+            if t_key in self._reverse_pending:
+                self._reverse_pending.move_to_end(t_key)
+                self._reverse_pending[t_key] = (artist, track)
+            else:
+                if len(self._reverse_pending) >= MA_REVERSE_QUEUE_MAX:
+                    return False
+                self._reverse_pending[t_key] = (artist, track)
+            self._reverse_cond.notify()
+        return True
+
+    def _lookup_local_safe_uri(self, artist: str, track: str) -> str:
+        t_key = make_track_key(artist, track)
+        a_norm = normalize_key(artist)
+        t_norm = normalize_key(track)
+
+        def _read(c: sqlite3.Connection) -> str:
+            row = c.execute(
+                "SELECT ma_uri FROM ma_favorites_sync WHERE track_key = ? AND ma_uri != '' ORDER BY updated_at DESC LIMIT 1",
+                (t_key,),
+            ).fetchone()
+            if row and is_safe_ma_uri(row["ma_uri"]):
+                return row["ma_uri"]
+            row = c.execute(
+                "SELECT current_uri FROM wave_sessions WHERE lower(current_artist) = ? AND lower(current_track) = ? AND current_uri != '' "
+                "ORDER BY updated_at DESC LIMIT 1",
+                (a_norm, t_norm),
+            ).fetchone()
+            if row and is_safe_ma_uri(row["current_uri"]):
+                return row["current_uri"]
+            row = c.execute(
+                "SELECT uri FROM playlist_items WHERE lower(artist) = ? AND lower(track) = ? AND uri != '' ORDER BY id DESC LIMIT 1",
+                (a_norm, t_norm),
+            ).fetchone()
+            if row and is_safe_ma_uri(row["uri"]):
+                return row["uri"]
+            return ""
+
+        return self._run_read(_read)
+
+    def _push_favorite_to_ma(self, artist: str, track: str) -> bool:
+        """Best-effort push of a local like to MA favorites using server-side URI resolution only."""
+        cfg = self._get_raw_settings()
+        eff_token = self._effective_ma_token(cfg)
+        if cfg["ma_token"] and not eff_token:
+            return False
+        t_key = make_track_key(artist, track)
+        target_name = cfg["ma_favorite_profile"]
+
+        def _already_active(c: sqlite3.Connection) -> bool:
+            try:
+                prof = self._resolve_profile(c, target_name)
+            except ValueError:
+                return False
+            row = c.execute(
+                "SELECT 1 FROM ma_favorites_sync WHERE profile_id = ? AND track_key = ? AND active = 1",
+                (prof["id"], t_key),
+            ).fetchone()
+            return row is not None
+
+        if self._run_read(_already_active):
+            return True
+        uri = self._lookup_local_safe_uri(artist, track)
+        if not uri:
+            try:
+                found = self.ma.search_track(cfg["ma_url"], eff_token, artist, track)
+                if found and is_safe_ma_uri(found.get("uri") or ""):
+                    uri = found["uri"]
+            except Exception as exc:
+                print(f"[wave fav push warn] search failed: {_sanitize_error(exc, (eff_token,))}", flush=True)
+                return False
+        if not uri or not is_safe_ma_uri(uri):
+            return False
+        try:
+            self.ma.add_favorite(cfg["ma_url"], eff_token, uri)
+            return True
+        except Exception as exc:
+            print(f"[wave fav push warn] add_favorite failed: {_sanitize_error(exc, (eff_token,))}", flush=True)
+            return False
+
+    def _reverse_worker_loop(self) -> None:
+        while not self._reverse_stop.is_set():
+            with self._reverse_cond:
+                while not self._reverse_pending and not self._reverse_stop.is_set():
+                    self._reverse_cond.wait(timeout=1.0)
+                if self._reverse_stop.is_set():
+                    return
+                _, (artist, track) = self._reverse_pending.popitem(last=False)
+            self._push_favorite_to_ma(artist, track)
+
+    def _sync_worker_loop(self) -> None:
+        # Initial sync at startup establishes persistent WS listener and catches missed likes.
+        res = self.sync_ma_favorites(trigger="startup")
+        backoff = 300.0 if res.get("status") in ("auth_required", "auth_error", "token_origin_mismatch") else 5.0
+        while not self._sync_stop.is_set():
+            cfg = self._get_raw_settings()
+            interval = self._parse_sync_interval(cfg["ma_sync_interval_seconds"])
+            connected = hasattr(self.ma, "is_connected") and self.ma.is_connected()
+            if interval > 0:
+                wait_sec = max(float(interval), backoff) if (connected and backoff >= 300.0) else (float(interval) if connected else backoff)
+            else:
+                wait_sec = 60.0 if connected else backoff
+            woken = self._sync_trigger.wait(timeout=wait_sec)
+            if self._sync_stop.is_set():
+                return
+            if woken:
+                if self._sync_debounce_seconds > 0:
+                    if self._sync_stop.wait(timeout=self._sync_debounce_seconds):
+                        return
+                self._sync_trigger.clear()
+                if self._sync_stop.is_set():
+                    return
+                res = self.sync_ma_favorites(trigger="event")
+            elif interval > 0 or not connected:
+                res = self.sync_ma_favorites(trigger="poll" if interval > 0 else "reconnect")
+            else:
+                continue
+            if res.get("ok"):
+                backoff = 5.0
+            elif res.get("status") in ("auth_required", "auth_error", "token_origin_mismatch"):
+                # Avoid spamming MA while credentials are missing or invalid; settings update wakes us immediately.
+                backoff = 300.0
+            else:
+                backoff = min(60.0, backoff * 2.0)
+
+    def sync_ma_favorites(
+        self,
+        trigger: str = "manual",
+        limit: int = MA_FAV_PAGE_LIMIT,
+        max_pages: int = MA_FAV_MAX_PAGES,
+    ) -> dict[str, Any]:
+        """Authoritatively pull favorite tracks from Music Assistant into wave.db.
+
+        Idempotent: repeated calls do not duplicate feedback rows or inflate weights.
+        Protects explicit local dislikes and manual/voice likes on both import and unfavorite.
+        """
+        if not self._sync_lock.acquire(blocking=False):
+            return {"ok": False, "status": "already_running", "error": "Синхронизация уже выполняется"}
+        try:
+            cfg = self._get_raw_settings()
+            eff_token = self._effective_ma_token(cfg)
+            target_name = cfg["ma_favorite_profile"]
+            now = _utc_now()
+
+            if cfg["ma_token"] and not eff_token:
+                err_msg = "Токен MA привязан к другому адресу; введите токен заново"
+                self._run_write(lambda c: self._set_settings_bulk(c, {"ma_sync_last_error": err_msg}, now))
+                return {"ok": False, "status": "token_origin_mismatch", "target_profile": target_name, "error": err_msg}
+
+            page_limit = min(max(int(limit), 1), 250)
+            pages_cap = max(1, int(max_pages))
+            fetched: dict[str, dict[str, Any]] = {}
+            incomplete = False
+            offset = 0
+
+            try:
+                for page_idx in range(pages_cap):
+                    if self._sync_stop.is_set():
+                        return {"ok": False, "status": "stopped", "target_profile": target_name, "error": "Синхронизация остановлена"}
+                    page = self.ma.get_library_tracks(
+                        cfg["ma_url"],
+                        eff_token,
+                        favorite=True,
+                        limit=page_limit,
+                        offset=offset,
+                    )
+                    if not page:
+                        break
+                    for raw_item in page:
+                        parsed = _extract_ma_track(raw_item)
+                        if parsed is None:
+                            continue
+                        if parsed["favorite"] is False:
+                            raise MusicAssistantError(
+                                "ma_favorite_filter_ignored",
+                                "MA вернул неизбранный трек при запросе favorite=true; импорт отменён",
+                            )
+                        t_key = parsed["track_key"]
+                        prev = fetched.get(t_key)
+                        if prev is None:
+                            fetched[t_key] = parsed
+                        else:
+                            if not prev["uri"] and parsed["uri"]:
+                                prev["uri"] = parsed["uri"]
+                            if not prev["item_id"] and parsed["item_id"]:
+                                prev["item_id"] = parsed["item_id"]
+                    if len(page) < page_limit:
+                        break
+                    offset += len(page)
+                    if page_idx == pages_cap - 1:
+                        incomplete = True
+            except MusicAssistantError as exc:
+                err_msg = _clean_text(exc.message, 200)
+                self._run_write(lambda c: self._set_settings_bulk(c, {"ma_sync_last_error": err_msg}, now))
+                return {"ok": False, "status": exc.status, "target_profile": target_name, "error": err_msg}
+            except Exception as exc:
+                err_msg = _sanitize_error(exc, (eff_token,))
+                self._run_write(lambda c: self._set_settings_bulk(c, {"ma_sync_last_error": err_msg}, now))
+                return {"ok": False, "status": "sync_error", "target_profile": target_name, "error": err_msg}
+
+            def _apply(c: sqlite3.Connection) -> dict[str, Any]:
+                try:
+                    prof = self._resolve_profile(c, target_name)
+                except ValueError:
+                    prof = self._resolve_profile(c, "")
+                pid = prof["id"]
+                resolved_name = prof["name"]
+
+                existing_rows = {
+                    r["track_key"]: dict(r)
+                    for r in c.execute(
+                        "SELECT track_key, artist, track, ma_uri, ma_item_id, feedback_id, weight_delta, active "
+                        "FROM ma_favorites_sync WHERE profile_id = ?",
+                        (pid,),
+                    ).fetchall()
+                }
+                prev_active = sum(1 for r in existing_rows.values() if int(r["active"]) == 1)
+
+                imported = 0
+                skipped = 0
+                removed = 0
+                protected_dislikes = 0
+
+                for t_key, item in fetched.items():
+                    ex = existing_rows.get(t_key)
+                    if ex is not None and int(ex["active"]) == 1:
+                        if (item["uri"] and item["uri"] != ex["ma_uri"]) or (item["item_id"] and item["item_id"] != ex["ma_item_id"]):
+                            c.execute(
+                                "UPDATE ma_favorites_sync SET ma_uri = ?, ma_item_id = ?, updated_at = ? "
+                                "WHERE profile_id = ? AND track_key = ?",
+                                (item["uri"] or ex["ma_uri"], item["item_id"] or ex["ma_item_id"], now, pid, t_key),
+                            )
+                        skipped += 1
+                        continue
+
+                    latest_fb = c.execute(
+                        "SELECT action FROM feedback WHERE profile_id = ? AND track_key = ? "
+                        "AND action IN ('like', 'dislike') ORDER BY id DESC LIMIT 1",
+                        (pid, t_key),
+                    ).fetchone()
+                    latest_act = latest_fb["action"] if latest_fb else ""
+
+                    if latest_act == "dislike":
+                        # Protect explicit local dislike; track in sync table with feedback_id=NULL.
+                        c.execute(
+                            "INSERT INTO ma_favorites_sync (profile_id, track_key, artist, track, ma_uri, ma_item_id, feedback_id, weight_delta, active, updated_at) "
+                            "VALUES (?, ?, ?, ?, ?, ?, NULL, 0.0, 1, ?) "
+                            "ON CONFLICT(profile_id, track_key) DO UPDATE SET "
+                            "artist=excluded.artist, track=excluded.track, ma_uri=excluded.ma_uri, ma_item_id=excluded.ma_item_id, "
+                            "feedback_id=NULL, weight_delta=0.0, active=1, updated_at=excluded.updated_at",
+                            (pid, t_key, item["artist"], item["track"], item["uri"], item["item_id"], now),
+                        )
+                        protected_dislikes += 1
+                        skipped += 1
+                        continue
+
+                    if latest_act == "like":
+                        # Manual/voice like already exists; link without duplicating or owning deletion.
+                        c.execute(
+                            "INSERT INTO ma_favorites_sync (profile_id, track_key, artist, track, ma_uri, ma_item_id, feedback_id, weight_delta, active, updated_at) "
+                            "VALUES (?, ?, ?, ?, ?, ?, NULL, 0.0, 1, ?) "
+                            "ON CONFLICT(profile_id, track_key) DO UPDATE SET "
+                            "artist=excluded.artist, track=excluded.track, ma_uri=excluded.ma_uri, ma_item_id=excluded.ma_item_id, "
+                            "feedback_id=NULL, weight_delta=0.0, active=1, updated_at=excluded.updated_at",
+                            (pid, t_key, item["artist"], item["track"], item["uri"], item["item_id"], now),
+                        )
+                        skipped += 1
+                        continue
+
+                    cur = c.execute(
+                        "INSERT INTO feedback (profile_id, artist, track, track_key, action, mood, created_at) "
+                        "VALUES (?, ?, ?, ?, 'like', '', ?)",
+                        (pid, item["artist"], item["track"], t_key, now),
+                    )
+                    fb_id = int(cur.lastrowid)
+                    a_key = normalize_key(item["artist"])
+                    w_row = c.execute(
+                        "SELECT weight FROM artist_weights WHERE profile_id = ? AND artist_key = ?",
+                        (pid, a_key),
+                    ).fetchone()
+                    old_w = float(w_row["weight"]) if w_row else 0.0
+                    new_w = max(WEIGHT_MIN, min(WEIGHT_MAX, old_w + WEIGHT_DELTAS["like"]))
+                    actual_delta = round(new_w - old_w, 4)
+                    c.execute(
+                        "INSERT INTO artist_weights (profile_id, artist_key, artist_name, weight, updated_at) "
+                        "VALUES (?, ?, ?, ?, ?) "
+                        "ON CONFLICT(profile_id, artist_key) DO UPDATE SET "
+                        "artist_name=excluded.artist_name, weight=excluded.weight, updated_at=excluded.updated_at",
+                        (pid, a_key, item["artist"], new_w, now),
+                    )
+                    c.execute(
+                        "INSERT INTO ma_favorites_sync (profile_id, track_key, artist, track, ma_uri, ma_item_id, feedback_id, weight_delta, active, updated_at) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?) "
+                        "ON CONFLICT(profile_id, track_key) DO UPDATE SET "
+                        "artist=excluded.artist, track=excluded.track, ma_uri=excluded.ma_uri, ma_item_id=excluded.ma_item_id, "
+                        "feedback_id=excluded.feedback_id, weight_delta=excluded.weight_delta, active=1, updated_at=excluded.updated_at",
+                        (pid, t_key, item["artist"], item["track"], item["uri"], item["item_id"], fb_id, actual_delta, now),
+                    )
+                    imported += 1
+
+                # Persisted 2-consecutive-empty guard prevents mass removal on transient empty MA replies.
+                row_empty = c.execute(
+                    "SELECT value FROM settings WHERE key = 'ma_sync_consecutive_empty'"
+                ).fetchone()
+                try:
+                    consecutive_empty = int(row_empty["value"]) if row_empty else 0
+                except (TypeError, ValueError):
+                    consecutive_empty = 0
+
+                can_deactivate = False
+                mass_delete_held = False
+                if incomplete:
+                    # Never prune outside seen set when pagination hit safety cap.
+                    can_deactivate = False
+                elif len(fetched) == 0 and prev_active > 0:
+                    consecutive_empty += 1
+                    if consecutive_empty >= 2:
+                        can_deactivate = True
+                    else:
+                        mass_delete_held = True
+                else:
+                    consecutive_empty = 0
+                    can_deactivate = True
+
+                if can_deactivate:
+                    for t_key, ex in existing_rows.items():
+                        if int(ex["active"]) != 1 or t_key in fetched:
+                            continue
+                        fid = ex.get("feedback_id")
+                        w_delta = float(ex.get("weight_delta") or 0.0)
+                        c.execute(
+                            "UPDATE ma_favorites_sync SET active = 0, feedback_id = NULL, weight_delta = 0.0, updated_at = ? "
+                            "WHERE profile_id = ? AND track_key = ?",
+                            (now, pid, t_key),
+                        )
+                        if fid is not None:
+                            del_cur = c.execute(
+                                "DELETE FROM feedback WHERE id = ? AND profile_id = ? AND action = 'like'",
+                                (int(fid), pid),
+                            )
+                            if del_cur.rowcount == 1 and w_delta != 0.0:
+                                a_key = normalize_key(ex["artist"])
+                                c.execute(
+                                    "UPDATE artist_weights SET "
+                                    "weight = MAX(?, MIN(?, weight - ?)), updated_at = ? "
+                                    "WHERE profile_id = ? AND artist_key = ?",
+                                    (WEIGHT_MIN, WEIGHT_MAX, w_delta, now, pid, a_key),
+                                )
+                        removed += 1
+
+                total_active = int(
+                    c.execute(
+                        "SELECT COUNT(*) FROM ma_favorites_sync WHERE profile_id = ? AND active = 1",
+                        (pid,),
+                    ).fetchone()[0]
+                )
+                err_note = ""
+                if incomplete:
+                    err_note = "Синхронизация обрезана по лимиту страниц; удаление пропущено"
+                elif mass_delete_held:
+                    err_note = "MA вернул 0 избранных треков; удаление отложено до подтверждения"
+
+                self._set_settings_bulk(
+                    c,
+                    {
+                        "ma_sync_consecutive_empty": str(consecutive_empty),
+                        "ma_sync_incomplete": "1" if incomplete else "0",
+                        "ma_sync_last_at": now,
+                        "ma_sync_last_imported": str(imported),
+                        "ma_sync_last_removed": str(removed),
+                        "ma_sync_last_skipped": str(skipped),
+                        "ma_sync_last_error": err_note,
+                    },
+                    now,
+                )
+                return {
+                    "ok": True,
+                    "status": "incomplete" if incomplete else ("empty_held" if mass_delete_held else "ok"),
+                    "trigger": trigger,
+                    "target_profile": resolved_name,
+                    "imported": imported,
+                    "removed": removed,
+                    "skipped": skipped,
+                    "protected_dislikes": protected_dislikes,
+                    "total_ma_favorites": len(fetched),
+                    "total_synced": total_active,
+                    "incomplete": incomplete,
+                    "empty_held": mass_delete_held,
+                    "last_sync_at": now,
+                    "error": err_note,
+                }
+
+            return self._run_write(_apply)
+        finally:
+            self._sync_lock.release()
+
+    def get_ma_sync_status(self) -> dict[str, Any]:
+        cfg = self._get_raw_settings()
+        target_name = cfg["ma_favorite_profile"]
+        interval = self._parse_sync_interval(cfg["ma_sync_interval_seconds"])
+
+        def _read(c: sqlite3.Connection) -> tuple[str, int]:
+            try:
+                prof = self._resolve_profile(c, target_name)
+            except ValueError:
+                prof = self._resolve_profile(c, "")
+            cnt = int(
+                c.execute(
+                    "SELECT COUNT(*) FROM ma_favorites_sync WHERE profile_id = ? AND active = 1",
+                    (prof["id"],),
+                ).fetchone()[0]
+            )
+            return prof["name"], cnt
+
+        resolved_name, total_synced = self._run_read(_read)
+        with self._sync_state_lock:
+            running = self._sync_running
+            last_event_at = self._last_ws_event_at
+        try:
+            last_imp = int(cfg["ma_sync_last_imported"])
+        except (TypeError, ValueError):
+            last_imp = 0
+        try:
+            last_rem = int(cfg["ma_sync_last_removed"])
+        except (TypeError, ValueError):
+            last_rem = 0
+        try:
+            last_skip = int(cfg["ma_sync_last_skipped"])
+        except (TypeError, ValueError):
+            last_skip = 0
+        return {
+            "running": running,
+            "target_profile": target_name,
+            "resolved_profile": resolved_name,
+            "interval_seconds": interval,
+            "last_sync_at": cfg["ma_sync_last_at"],
+            "last_event_at": last_event_at,
+            "last_imported": last_imp,
+            "last_removed": last_rem,
+            "last_skipped": last_skip,
+            "total_synced": total_synced,
+            "incomplete": cfg["ma_sync_incomplete"] == "1",
+            "last_error": cfg["ma_sync_last_error"],
+        }
 
     # ------------------------------------------------------------------
     # Playlists
@@ -2076,7 +2930,7 @@ class WaveEngine:
         # Record skip only once we know a replacement candidate exists.
         if skip_current:
             try:
-                self.record_feedback(prof["name"], "skip", mood=mood)
+                self.record_feedback(prof["name"], "skip", mood=mood, sync_to_ma=False)
             except ValueError:
                 pass
 
@@ -2235,4 +3089,5 @@ class WaveEngine:
             "players": players,
             "profiles": profiles,
             "selected_profile": selected_profile,
+            "ma_sync": self.get_ma_sync_status(),
         }
