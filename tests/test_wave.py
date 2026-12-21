@@ -69,7 +69,38 @@ class _FakeWS:
         self.closed = True
 
 
-def _make_engine(tmp_path, options=None, lastfm=None, ma=None, rng_seed=42):
+def _empty_deezer():
+    class _EmptyDZ:
+        def search_artist(self, query, limit=3):
+            return [], None
+
+        def artist_related(self, artist_id, limit=10):
+            return [], None
+
+        def artist_top_tracks(self, artist_id, limit=10, fallback_artist=""):
+            return [], None
+
+        def search_track(self, query, limit=10):
+            return [], None
+
+    return _EmptyDZ()
+
+
+def _empty_listenbrainz():
+    class _EmptyLB:
+        def search_artist_mbid(self, artist):
+            return None, None
+
+        def similar_artists(self, artist_mbid, limit=10):
+            return [], None
+
+        def find_similar_artists(self, artist, limit=8):
+            return [], None
+
+    return _EmptyLB()
+
+
+def _make_engine(tmp_path, options=None, lastfm=None, ma=None, rng_seed=42, deezer=None, listenbrainz=None):
     db_path = str(tmp_path / "wave.db")
     opt_path = str(tmp_path / "options.json")
     if options is not None:
@@ -80,6 +111,8 @@ def _make_engine(tmp_path, options=None, lastfm=None, ma=None, rng_seed=42):
         lastfm_client=lastfm,
         ma_client=ma,
         rng=random.Random(rng_seed),
+        deezer_client=deezer if deezer is not None else _empty_deezer(),
+        listenbrainz_client=listenbrainz if listenbrainz is not None else _empty_listenbrainz(),
     )
 
 
@@ -334,6 +367,203 @@ def test_lastfm_redirect_handler_and_oversized_response():
     assert res == [] and err == "response_too_large"
 
 
+def test_deezer_client_search_related_top_cache_and_errors():
+    def _handler(req):
+        url = req.full_url
+        if "api.deezer.com/search/artist" in url:
+            if "q=FailBand" in url:
+                return _FakeResp(json.dumps({"error": {"code": 4, "message": "Quota limit"}}).encode("utf-8"))
+            return _FakeResp(json.dumps({"data": [{"id": 399, "name": "Radiohead"}]}).encode("utf-8"))
+        if "api.deezer.com/artist/399/related" in url:
+            return _FakeResp(json.dumps({"data": [{"id": 500, "name": "Thom Yorke"}, {"id": 501, "name": "Muse"}]}).encode("utf-8"))
+        if "api.deezer.com/artist/399/top" in url:
+            return _FakeResp(json.dumps({"data": [{"title": "Creep", "artist": {"name": "Radiohead"}}]}).encode("utf-8"))
+        if "api.deezer.com/search/track" in url:
+            return _FakeResp(json.dumps({"data": [{"title": "Karma Police", "artist": {"name": "Radiohead"}}]}).encode("utf-8"))
+        return _FakeResp(b"{}")
+
+    opener = _FakeOpener(_handler)
+    dz = we.DeezerClient(timeout=2.0, opener=opener)
+
+    arts, err = dz.search_artist("Radiohead", limit=3)
+    assert err is None and arts == [{"id": 399, "name": "Radiohead"}]
+    # Cache hit on repeated call
+    arts2, _ = dz.search_artist("Radiohead", limit=3)
+    assert arts2 == arts and len(opener.calls) == 1
+
+    # API error payload handled cleanly
+    fail_arts, fail_err = dz.search_artist("FailBand")
+    assert fail_arts == [] and fail_err == "deezer_error_4"
+
+    # Invalid artist_id rejected without network call
+    assert dz.artist_related(-1)[1] == "invalid_artist_id"
+    assert dz.artist_top_tracks("bad")[1] == "invalid_artist_id"
+
+    rel, err_r = dz.artist_related(399)
+    assert err_r is None and [x["name"] for x in rel] == ["Thom Yorke", "Muse"]
+    top, err_t = dz.artist_top_tracks(399)
+    assert err_t is None and top[0]["track"] == "Creep" and top[0]["source"] == "deezer_artist_top"
+    tr, err_st = dz.search_track("Karma Police")
+    assert err_st is None and tr[0]["track"] == "Karma Police" and tr[0]["source"] == "deezer_search_track"
+
+
+def test_listenbrainz_client_mbid_similar_formats_and_errors():
+    mbid_seed = "a74b1b7f-71a5-4011-9441-d0b5e4122711"
+    mbid_sim = "fd857293-5ab8-40de-b29e-55a69d4e4d0f"
+
+    def _handler(req):
+        url = req.full_url
+        if "musicbrainz.org/ws/2/artist/" in url:
+            if "Missing" in url:
+                return _FakeResp(json.dumps({"artists": []}).encode("utf-8"))
+            if "ErrorBand" in url:
+                raise urllib.error.HTTPError(url, 503, "Service Unavailable", hdrs=None, fp=None)
+            return _FakeResp(json.dumps({"artists": [{"id": mbid_seed, "name": "Radiohead"}]}).encode("utf-8"))
+        if "labs.api.listenbrainz.org/similar-artists/json" in url:
+            if mbid_seed in url:
+                return _FakeResp(json.dumps({
+                    "reference_artists": [{"artist_mbid": mbid_seed, "name": "Radiohead", "score": None}],
+                    "similar_artists": [{"artist_mbid": mbid_sim, "name": "Muse", "score": 82}],
+                }).encode("utf-8"))
+            # Bare list format compatibility
+            return _FakeResp(json.dumps([{"artist_mbid": mbid_sim, "name": "Interpol", "score": 40}]).encode("utf-8"))
+        return _FakeResp(b"{}")
+
+    opener = _FakeOpener(_handler)
+    lb = we.ListenBrainzClient(timeout=2.0, opener=opener)
+
+    mbid, err = lb.search_artist_mbid('Radiohead"')
+    assert err is None and mbid == mbid_seed
+    sim, err_s = lb.find_similar_artists("Radiohead")
+    assert err_s is None and len(sim) == 1 and sim[0]["artist"] == "Muse" and sim[0]["score"] == 1.0
+
+    # Bare list format with different valid MBID
+    mbid_other = "11111111-1111-1111-1111-111111111111"
+    sim_list, err_l = lb.similar_artists(mbid_other)
+    assert err_l is None and sim_list[0]["artist"] == "Interpol"
+
+    # Empty result & HTTP 503 degrade gracefully
+    assert lb.find_similar_artists("Missing") == ([], None)
+    fail_sim, fail_err = lb.find_similar_artists("ErrorBand")
+    assert fail_sim == [] and fail_err == "HTTPError(503)"
+    # Invalid MBID rejected without network hit
+    assert lb.similar_artists("not-a-uuid")[1] == "invalid_mbid"
+
+
+def test_wave_default_priority_deezer_listenbrainz_and_status(tmp_path):
+    class _MockDZ:
+        def search_track(self, query, limit=10):
+            return [], None
+
+        def search_artist(self, query, limit=3):
+            mapping = {"Kino": [{"id": 1, "name": "Kino"}], "Alisa": [{"id": 2, "name": "Alisa"}], "DDT": [{"id": 3, "name": "DDT"}]}
+            return mapping.get(query, []), None
+
+        def artist_related(self, artist_id, limit=10):
+            return ([{"id": 2, "name": "Alisa", "score": 0.8}] if artist_id == 1 else []), None
+
+        def artist_top_tracks(self, artist_id, limit=10, fallback_artist=""):
+            tops = {
+                1: [{"artist": "Kino", "track": "Gruppa Krovi", "score": 0.9, "source": "deezer_artist_top"}],
+                2: [{"artist": "Alisa", "track": "Trassa E-95", "score": 0.85, "source": "deezer_artist_top"}],
+                3: [{"artist": "DDT", "track": "Osen", "score": 0.8, "source": "deezer_artist_top"}],
+            }
+            return tops.get(artist_id, []), None
+
+    class _MockLB:
+        def find_similar_artists(self, artist, limit=8):
+            return [{"artist": "DDT", "mbid": "", "score": 0.9}], None
+
+    eng = _make_engine(tmp_path, ma=_offline_ma(), deezer=_MockDZ(), listenbrainz=_MockLB())
+    try:
+        st = eng.get_status(probe_ma=False)
+        assert st["recommendation_source"] == "deezer+listenbrainz"
+        assert st["free_providers"] == ["deezer", "listenbrainz"]
+
+        rec = eng.recommend_candidates("Виталий", seed="Kino", limit=10)
+        assert rec["deezer_used"] is True
+        assert rec["listenbrainz_used"] is True
+        assert rec["lastfm_used"] is False
+        assert rec["providers_used"] == ["deezer", "listenbrainz"]
+        titles = {it["track"] for it in rec["items"]}
+        assert {"Gruppa Krovi", "Trassa E-95", "Osen"}.issubset(titles)
+
+        # When Last.fm key is added, status reports it as optional extra provider.
+        eng.update_settings({"lastfm_api_key": "legacy-lfm-key"})
+        st2 = eng.get_status(probe_ma=False)
+        assert st2["recommendation_source"] == "deezer+listenbrainz+lastfm"
+    finally:
+        eng.close()
+
+
+def test_deezer_listenbrainz_edge_cases_and_quota_short_circuit(tmp_path):
+    # Deezer: empty query skips network, bool artist_id rejected, self-ref/dedup in related, broken JSON -> invalid_json.
+    dz_calls = []
+
+    def _dz_handler(req):
+        dz_calls.append(req.full_url)
+        if "/search/artist" in req.full_url:
+            return _FakeResp(json.dumps({"data": [{"id": True, "name": "BoolBug"}, {"id": 10, "name": "Real"}]}).encode("utf-8"))
+        if "/artist/10/related" in req.full_url:
+            return _FakeResp(json.dumps({"data": [{"id": 10, "name": "Self"}, {"id": 20, "name": "Dup"}, {"id": 20, "name": "Dup"}]}).encode("utf-8"))
+        if "/artist/99/top" in req.full_url:
+            return _FakeResp(b"not-valid-json")
+        return _FakeResp(json.dumps({"data": None}).encode("utf-8"))
+
+    dz = we.DeezerClient(opener=_FakeOpener(_dz_handler))
+    assert dz.search_artist("   ") == ([], None) and dz_calls == []
+    assert dz.artist_related(True)[1] == "invalid_artist_id"
+    assert dz.artist_top_tracks(False)[1] == "invalid_artist_id"
+    assert dz.search_artist("Real")[0] == [{"id": 10, "name": "Real"}]
+    assert [x["id"] for x in dz.artist_related(10)[0]] == [20]
+    assert dz.artist_top_tracks(99)[1] == "invalid_json"
+
+    # ListenBrainz: uppercase MBID normalized, all-zero scores never raise ZeroDivisionError.
+    lb_urls = []
+    upper_mbid = "550E8400-E29B-41D4-A716-446655440000"
+
+    def _lb_handler(req):
+        lb_urls.append(req.full_url)
+        return _FakeResp(json.dumps({"similar_artists": [{"name": "ZeroArt", "score": 0}]}).encode("utf-8"))
+
+    lb = we.ListenBrainzClient(opener=_FakeOpener(_lb_handler))
+    sim, err = lb.similar_artists(upper_mbid)
+    assert err is None and sim[0]["score"] == 0.0
+    assert upper_mbid.lower() in lb_urls[0]
+
+    # Quota error short-circuits remaining Deezer calls and falls back to local DB.
+    quota_calls = {"n": 0}
+
+    class _QuotaDZ:
+        def search_track(self, query, limit=10):
+            quota_calls["n"] += 1
+            return [], "deezer_error_4"
+
+        def search_artist(self, query, limit=3):
+            quota_calls["n"] += 1
+            return [], "deezer_error_4"
+
+        def artist_related(self, artist_id, limit=10):
+            quota_calls["n"] += 1
+            return [], "deezer_error_4"
+
+        def artist_top_tracks(self, artist_id, limit=10, fallback_artist=""):
+            quota_calls["n"] += 1
+            return [], "deezer_error_4"
+
+    eng = _make_engine(tmp_path, ma=_offline_ma(), deezer=_QuotaDZ())
+    try:
+        pl = eng.create_playlist("Макс", "Local")
+        eng.add_playlist_item(pl["id"], "Aria", "Shtil")
+        rec = eng.recommend_candidates("Макс", seed="Kino - Peremen")
+        assert quota_calls["n"] == 1
+        assert rec["deezer_error"] == "deezer_error_4"
+        assert rec["providers_used"] == ["local"]
+        assert rec["items"][0]["track"] == "Shtil"
+    finally:
+        eng.close()
+
+
 def test_wave_excludes_disliked_and_recent_and_uses_fallback(tmp_path):
     eng = _make_engine(tmp_path, ma=_offline_ma())
     try:
@@ -515,8 +745,8 @@ def test_ma_circuit_breaker_opens():
 
 def test_concurrent_two_engines_sqlite_writes(tmp_path):
     db_path = str(tmp_path / "shared.db")
-    e1 = we.WaveEngine(db_path=db_path, options_path=str(tmp_path / "missing.json"), ma_client=_offline_ma())
-    e2 = we.WaveEngine(db_path=db_path, options_path=str(tmp_path / "missing.json"), ma_client=_offline_ma())
+    e1 = we.WaveEngine(db_path=db_path, options_path=str(tmp_path / "missing.json"), ma_client=_offline_ma(), deezer_client=_empty_deezer(), listenbrainz_client=_empty_listenbrainz())
+    e2 = we.WaveEngine(db_path=db_path, options_path=str(tmp_path / "missing.json"), ma_client=_offline_ma(), deezer_client=_empty_deezer(), listenbrainz_client=_empty_listenbrainz())
     try:
         def _worker(idx):
             eng = e1 if idx % 2 == 0 else e2

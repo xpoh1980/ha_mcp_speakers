@@ -38,6 +38,14 @@ DEFAULT_DB_PATH = "/data/wave.db"
 DEFAULT_OPTIONS_PATH = "/data/options.json"
 DEFAULT_MA_URL = "http://192.168.100.5:8095"
 LASTFM_API_BASE = "https://ws.audioscrobbler.com/2.0/"
+DEEZER_API_BASE = "https://api.deezer.com"
+MUSICBRAINZ_API_BASE = "https://musicbrainz.org/ws/2"
+LISTENBRAINZ_LABS_BASE = "https://labs.api.listenbrainz.org"
+LISTENBRAINZ_SIMILAR_ALGO = (
+    "session_based_days_7500_session_300_contribution_5_threshold_10_limit_100_filter_True_skip_30"
+)
+HTTP_USER_AGENT = "ha_mcp_speakers/1.2.1 (https://github.com/xpoh1980/ha_mcp_speakers)"
+_MBID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
 SCHEMA_VERSION = 1
 
 DEFAULT_PROFILES = ("Виталий", "Алёна", "Макс", "Таня", "Дом")
@@ -261,6 +269,32 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
         raise urllib.error.HTTPError(req.full_url, code, "Redirect blocked", headers, fp)
 
 
+def _safe_get_json(
+    opener: Any,
+    url: str,
+    timeout: float,
+    max_bytes: int = MAX_LASTFM_RESPONSE_BYTES,
+    secrets: tuple[str, ...] = (),
+) -> tuple[Any, Optional[str]]:
+    """Fetch JSON over HTTP(S) with strict timeout, size cap, and error sanitization."""
+    req = urllib.request.Request(
+        url,
+        method="GET",
+        headers={"User-Agent": HTTP_USER_AGENT, "Accept": "application/json"},
+    )
+    try:
+        with opener.open(req, timeout=timeout) as resp:
+            raw_bytes = resp.read(max_bytes + 1)
+            if len(raw_bytes) > max_bytes:
+                return None, "response_too_large"
+            data = json.loads(raw_bytes.decode("utf-8", errors="replace"))
+            return data, None
+    except json.JSONDecodeError:
+        return None, "invalid_json"
+    except Exception as exc:
+        return None, _sanitize_error(exc, secrets)
+
+
 class LastFmClient:
     """Minimal Last.fm REST client using stdlib urllib with bounded LRU cache."""
 
@@ -290,19 +324,9 @@ class LastFmClient:
             **params,
         }
         url = f"{LASTFM_API_BASE}?{urllib.parse.urlencode(query)}"
-        req = urllib.request.Request(
-            url,
-            method="GET",
-            headers={"User-Agent": "ha-mcp-speakers-wave/1.2.0"},
-        )
-        try:
-            with self._opener.open(req, timeout=self._timeout) as resp:
-                raw_bytes = resp.read(MAX_LASTFM_RESPONSE_BYTES + 1)
-                if len(raw_bytes) > MAX_LASTFM_RESPONSE_BYTES:
-                    return None, "response_too_large"
-                data = json.loads(raw_bytes.decode("utf-8", errors="replace"))
-        except Exception as exc:
-            return None, _sanitize_error(exc, (api_key,))
+        data, err = _safe_get_json(self._opener, url, self._timeout, secrets=(api_key,))
+        if err:
+            return None, err
 
         if not isinstance(data, dict):
             return None, "invalid_json"
@@ -390,6 +414,224 @@ class LastFmClient:
             if len(tags) >= limit:
                 break
         return tags, None
+
+
+def _is_positive_int(val: Any) -> bool:
+    return isinstance(val, int) and not isinstance(val, bool) and val > 0
+
+
+class DeezerClient:
+    """Keyless Deezer Public API client using stdlib urllib + bounded LRU cache."""
+
+    def __init__(
+        self,
+        timeout: float = LASTFM_TIMEOUT_SECONDS,
+        opener: Any = None,
+        cache: Optional[_LRUCache] = None,
+    ) -> None:
+        self._timeout = timeout
+        self._opener = opener or urllib.request.build_opener(_NoRedirectHandler())
+        self._cache = cache or _LRUCache()
+
+    def _get(self, path: str, params: Optional[dict[str, Any]] = None) -> tuple[Optional[dict[str, Any]], Optional[str]]:
+        qs = f"?{urllib.parse.urlencode(params)}" if params else ""
+        url = f"{DEEZER_API_BASE}{path}{qs}"
+        cache_key = f"dz:{path}:{json.dumps(sorted((str(k), str(v)) for k, v in (params or {}).items()), ensure_ascii=False)}"
+        cached = self._cache.get(cache_key)
+        if cached is not None:
+            return cached, None
+        data, err = _safe_get_json(self._opener, url, self._timeout)
+        if err:
+            return None, err
+        if not isinstance(data, dict):
+            return None, "invalid_json"
+        if "error" in data:
+            err_obj = data.get("error")
+            code = err_obj.get("code") if isinstance(err_obj, dict) else "unknown"
+            return None, f"deezer_error_{code}"
+        self._cache.set(cache_key, data)
+        return data, None
+
+    def search_artist(self, query: str, limit: int = 3) -> tuple[list[dict[str, Any]], Optional[str]]:
+        q = _clean_text(query, 120)
+        if not q:
+            return [], None
+        data, err = self._get("/search/artist", {"q": q, "limit": min(max(int(limit), 1), 10)})
+        if err or not data:
+            return [], err
+        out: list[dict[str, Any]] = []
+        for it in data.get("data") or []:
+            if not isinstance(it, dict):
+                continue
+            aid = it.get("id")
+            name = _clean_text(it.get("name"))
+            if _is_positive_int(aid) and name:
+                out.append({"id": aid, "name": name})
+        return out, None
+
+    def artist_related(self, artist_id: int, limit: int = 10) -> tuple[list[dict[str, Any]], Optional[str]]:
+        if isinstance(artist_id, bool):
+            return [], "invalid_artist_id"
+        try:
+            aid = int(artist_id)
+        except (TypeError, ValueError):
+            return [], "invalid_artist_id"
+        if aid <= 0:
+            return [], "invalid_artist_id"
+        data, err = self._get(f"/artist/{aid}/related", {"limit": min(max(int(limit), 1), 25)})
+        if err or not data:
+            return [], err
+        out: list[dict[str, Any]] = []
+        seen_ids: set[int] = {aid}
+        items = data.get("data") or []
+        for idx, it in enumerate(items):
+            if not isinstance(it, dict):
+                continue
+            rid = it.get("id")
+            name = _clean_text(it.get("name"))
+            if _is_positive_int(rid) and rid not in seen_ids and name:
+                seen_ids.add(rid)
+                score = max(0.3, 1.0 - idx * 0.06)
+                out.append({"id": rid, "name": name, "score": score})
+        return out, None
+
+    def artist_top_tracks(self, artist_id: int, limit: int = 10, fallback_artist: str = "") -> tuple[list[dict[str, Any]], Optional[str]]:
+        if isinstance(artist_id, bool):
+            return [], "invalid_artist_id"
+        try:
+            aid = int(artist_id)
+        except (TypeError, ValueError):
+            return [], "invalid_artist_id"
+        if aid <= 0:
+            return [], "invalid_artist_id"
+        data, err = self._get(f"/artist/{aid}/top", {"limit": min(max(int(limit), 1), 25)})
+        if err or not data:
+            return [], err
+        out: list[dict[str, Any]] = []
+        for idx, it in enumerate(data.get("data") or []):
+            if not isinstance(it, dict):
+                continue
+            t_name = _clean_text(it.get("title") or it.get("title_short"))
+            art_obj = it.get("artist")
+            a_name = _clean_text(art_obj.get("name") if isinstance(art_obj, dict) else fallback_artist)
+            if t_name and a_name:
+                rank_score = max(0.25, 0.95 - idx * 0.05)
+                out.append({"artist": a_name, "track": t_name, "score": rank_score, "source": "deezer_artist_top"})
+        return out, None
+
+    def search_track(self, query: str, limit: int = 10) -> tuple[list[dict[str, Any]], Optional[str]]:
+        q = _clean_text(query, 160)
+        if not q:
+            return [], None
+        data, err = self._get("/search/track", {"q": q, "limit": min(max(int(limit), 1), 25)})
+        if err or not data:
+            return [], err
+        out: list[dict[str, Any]] = []
+        for idx, it in enumerate(data.get("data") or []):
+            if not isinstance(it, dict):
+                continue
+            t_name = _clean_text(it.get("title") or it.get("title_short"))
+            art_obj = it.get("artist")
+            a_name = _clean_text(art_obj.get("name") if isinstance(art_obj, dict) else "")
+            if t_name and a_name:
+                rank_score = max(0.25, 0.9 - idx * 0.05)
+                out.append({"artist": a_name, "track": t_name, "score": rank_score, "source": "deezer_search_track"})
+        return out, None
+
+
+class ListenBrainzClient:
+    """Keyless MusicBrainz + ListenBrainz Labs similar-artists client."""
+
+    def __init__(
+        self,
+        timeout: float = LASTFM_TIMEOUT_SECONDS,
+        opener: Any = None,
+        cache: Optional[_LRUCache] = None,
+    ) -> None:
+        self._timeout = timeout
+        self._opener = opener or urllib.request.build_opener(_NoRedirectHandler())
+        self._cache = cache or _LRUCache()
+
+    def search_artist_mbid(self, artist: str) -> tuple[Optional[str], Optional[str]]:
+        clean = _clean_text(artist, 120).replace('"', " ").strip()
+        if not clean:
+            return None, None
+        cache_key = f"mb:artist:{normalize_key(clean)}"
+        cached = self._cache.get(cache_key)
+        if cached is not None:
+            return (cached or None), None
+        query = urllib.parse.urlencode({"query": f'artist:"{clean}"', "fmt": "json", "limit": 1})
+        url = f"{MUSICBRAINZ_API_BASE}/artist/?{query}"
+        data, err = _safe_get_json(self._opener, url, self._timeout)
+        if err:
+            return None, err
+        if not isinstance(data, dict):
+            return None, "invalid_json"
+        artists = data.get("artists") or []
+        if not isinstance(artists, list) or not artists:
+            self._cache.set(cache_key, "")
+            return None, None
+        first = artists[0]
+        mbid = _clean_text(first.get("id") if isinstance(first, dict) else "", 64)
+        if not _MBID_RE.fullmatch(mbid):
+            return None, None
+        self._cache.set(cache_key, mbid)
+        return mbid, None
+
+    def similar_artists(self, artist_mbid: str, limit: int = 10) -> tuple[list[dict[str, Any]], Optional[str]]:
+        mbid = _clean_text(artist_mbid, 64).lower()
+        if not _MBID_RE.fullmatch(mbid):
+            return [], "invalid_mbid"
+        lim = min(max(int(limit), 1), 25)
+        cache_key = f"lb:sim:{mbid}:{lim}"
+        cached = self._cache.get(cache_key)
+        if cached is not None:
+            return cached, None
+        query = urllib.parse.urlencode({"artist_mbid": mbid, "algorithm": LISTENBRAINZ_SIMILAR_ALGO})
+        url = f"{LISTENBRAINZ_LABS_BASE}/similar-artists/json?{query}"
+        data, err = _safe_get_json(self._opener, url, self._timeout)
+        if err:
+            return [], err
+
+        # Support both current dict format {"similar_artists": [...]} and bare list responses.
+        if isinstance(data, dict):
+            items = data.get("similar_artists") or []
+        elif isinstance(data, list):
+            items = data
+        else:
+            return [], "invalid_json"
+
+        raw_scores: list[float] = []
+        parsed: list[tuple[str, str, float]] = []
+        for it in items:
+            if not isinstance(it, dict):
+                continue
+            name = _clean_text(it.get("name"))
+            if not name:
+                continue
+            r_mbid = _clean_text(it.get("artist_mbid") or "", 64)
+            try:
+                sc = float(it.get("score") if it.get("score") is not None else 0.5)
+            except (TypeError, ValueError):
+                sc = 0.5
+            parsed.append((name, r_mbid if _MBID_RE.fullmatch(r_mbid) else "", max(0.0, sc)))
+            raw_scores.append(max(0.0, sc))
+
+        max_score = max(raw_scores) if raw_scores else 1.0
+        scale = max_score if max_score > 1.0 else 1.0
+        out: list[dict[str, Any]] = []
+        for name, r_mbid, sc in parsed[:lim]:
+            out.append({"artist": name, "mbid": r_mbid, "score": round(min(sc / scale, 1.0), 3)})
+        self._cache.set(cache_key, out)
+        return out, None
+
+    def find_similar_artists(self, artist: str, limit: int = 8) -> tuple[list[dict[str, Any]], Optional[str]]:
+        mbid, err = self.search_artist_mbid(artist)
+        if err:
+            return [], err
+        if not mbid:
+            return [], None
+        return self.similar_artists(mbid, limit=limit)
 
 
 class MusicAssistantError(Exception):
@@ -771,10 +1013,14 @@ class WaveEngine:
         lastfm_client: Optional[LastFmClient] = None,
         ma_client: Optional[MusicAssistantClient] = None,
         rng: Optional[random.Random] = None,
+        deezer_client: Optional[DeezerClient] = None,
+        listenbrainz_client: Optional[ListenBrainzClient] = None,
     ) -> None:
         self.db_path = db_path or os.environ.get("WAVE_DB_PATH") or DEFAULT_DB_PATH
         self.options_path = options_path or os.environ.get("HA_OPTIONS_PATH") or DEFAULT_OPTIONS_PATH
         self.lastfm = lastfm_client or LastFmClient()
+        self.deezer = deezer_client or DeezerClient()
+        self.listenbrainz = listenbrainz_client or ListenBrainzClient()
         self.ma = ma_client or MusicAssistantClient()
         self._fixed_rng = rng
         self._rng_local = threading.local()
@@ -1528,26 +1774,30 @@ class WaveEngine:
         seed_artist, seed_track = _parse_seed(eff_seed)
 
         candidates: dict[str, dict[str, Any]] = {}
+        deezer_error: Optional[str] = None
+        used_deezer = False
+        listenbrainz_error: Optional[str] = None
+        used_listenbrainz = False
         lastfm_error: Optional[str] = None
         used_lastfm = False
 
-        def _add_candidate(artist: str, track: str, base_score: float, source: str, uri: str = "", row_mood: str = "") -> None:
+        def _add_candidate(artist: str, track: str, base_score: float, source: str, uri: str = "", row_mood: str = "") -> bool:
             a = _clean_text(artist)
             t = _clean_text(track)
             if not a or not t:
-                return
+                return False
             t_key = make_track_key(a, t)
             if t_key in ctx["disliked"]:
-                return
+                return False
             if not include_recent and t_key in ctx["recent"]:
-                return
+                return False
             if t_key in candidates:
                 if base_score > candidates[t_key]["base_score"]:
                     candidates[t_key]["base_score"] = base_score
                     candidates[t_key]["source"] = source
                 if uri and not candidates[t_key].get("uri"):
                     candidates[t_key]["uri"] = uri
-                return
+                return False
             candidates[t_key] = {
                 "artist": a,
                 "track": t,
@@ -1557,8 +1807,89 @@ class WaveEngine:
                 "uri": uri,
                 "mood": normalize_key(row_mood),
             }
+            return True
 
-        # 1) Last.fm recommendations when API key is configured.
+        seed_artists: list[str] = [seed_artist] if seed_artist else list(ctx["top_artists"][:2])
+        deezer_quota_hit = False
+
+        # 1) Free default: Deezer Public API (search + top + related artists).
+        if seed_artist and seed_track:
+            dz_tracks, err = self.deezer.search_track(f"{seed_artist} {seed_track}", limit=8)
+            if err:
+                deezer_error = err
+                if err == "deezer_error_4":
+                    deezer_quota_hit = True
+            for it in dz_tracks:
+                if _add_candidate(it["artist"], it["track"], it["score"], it["source"]):
+                    used_deezer = True
+
+        for s_art in seed_artists:
+            if deezer_quota_hit:
+                break
+            found_arts, err = self.deezer.search_artist(s_art, limit=1)
+            if err:
+                if not deezer_error:
+                    deezer_error = err
+                if err == "deezer_error_4":
+                    deezer_quota_hit = True
+                    break
+            if not found_arts:
+                continue
+            aid = found_arts[0]["id"]
+            if seed_artist:
+                top_tr, err_t = self.deezer.artist_top_tracks(aid, limit=6, fallback_artist=found_arts[0]["name"])
+                if err_t:
+                    if not deezer_error:
+                        deezer_error = err_t
+                    if err_t == "deezer_error_4":
+                        deezer_quota_hit = True
+                        break
+                for it in top_tr:
+                    if _add_candidate(it["artist"], it["track"], it["score"], it["source"]):
+                        used_deezer = True
+            rel_arts, err_r = self.deezer.artist_related(aid, limit=6)
+            if err_r:
+                if not deezer_error:
+                    deezer_error = err_r
+                if err_r == "deezer_error_4":
+                    deezer_quota_hit = True
+                    break
+            for rel in rel_arts[:3]:
+                rel_tr, err_rel = self.deezer.artist_top_tracks(rel["id"], limit=3, fallback_artist=rel["name"])
+                if err_rel == "deezer_error_4":
+                    deezer_quota_hit = True
+                    break
+                for it in rel_tr:
+                    if _add_candidate(it["artist"], it["track"], it["score"] * rel["score"], "deezer_related_artist"):
+                        used_deezer = True
+
+        # 2) Free complement/fallback: MusicBrainz + ListenBrainz Labs similar artists.
+        if seed_artists and (len(candidates) < lim or not used_deezer) and not deezer_quota_hit:
+            target_art = seed_artists[0]
+            lb_sim, lb_err = self.listenbrainz.find_similar_artists(target_art, limit=6)
+            if lb_err:
+                listenbrainz_error = lb_err
+            for sim_art in lb_sim[:3]:
+                dz_found, err_f = self.deezer.search_artist(sim_art["artist"], limit=1)
+                if err_f == "deezer_error_4":
+                    deezer_quota_hit = True
+                    break
+                if dz_found:
+                    lb_tr, _ = self.deezer.artist_top_tracks(
+                        dz_found[0]["id"],
+                        limit=3,
+                        fallback_artist=sim_art["artist"],
+                    )
+                    for it in lb_tr:
+                        if _add_candidate(
+                            it["artist"],
+                            it["track"],
+                            it["score"] * max(0.35, sim_art["score"]),
+                            "listenbrainz_similar_artist",
+                        ):
+                            used_listenbrainz = True
+
+        # 3) Optional: Last.fm recommendations when user explicitly configured an API key.
         if api_key:
             if seed_artist and seed_track:
                 sim, err = self.lastfm.track_get_similar(api_key, seed_artist, seed_track, limit=20)
@@ -1593,14 +1924,17 @@ class WaveEngine:
                             used_lastfm = True
                             _add_candidate(it["artist"], it["track"], it["score"] * art["score"], "lastfm_profile_radio")
 
-        # 2) Local SQLite fallback (always added as reserve pool if Last.fm missing/empty/failed).
+        # 4) Local SQLite fallback (always added as reserve pool).
+        used_local = False
         for row in ctx["local_liked"]:
             base = 0.9 if row["action"] == "like" else 0.45
-            _add_candidate(row["artist"], row["track"], base, f"local_{row['action']}", row_mood=row.get("mood") or "")
+            if _add_candidate(row["artist"], row["track"], base, f"local_{row['action']}", row_mood=row.get("mood") or ""):
+                used_local = True
         for row in ctx["playlist_items"]:
-            _add_candidate(row["artist"], row["track"], 0.7, "local_playlist", uri=row.get("uri") or "")
+            if _add_candidate(row["artist"], row["track"], 0.7, "local_playlist", uri=row.get("uri") or ""):
+                used_local = True
 
-        # 3) If seed itself is a specific track and pool is empty, allow seed track.
+        # 5) If seed itself is a specific track and pool is empty, allow seed track.
         if not candidates and seed_artist and seed_track:
             _add_candidate(seed_artist, seed_track, 0.8, "seed")
 
@@ -1633,10 +1967,24 @@ class WaveEngine:
             })
 
         scored.sort(key=lambda x: x["score"], reverse=True)
+        providers_used: list[str] = []
+        if used_deezer:
+            providers_used.append("deezer")
+        if used_listenbrainz:
+            providers_used.append("listenbrainz")
+        if used_lastfm:
+            providers_used.append("lastfm")
+        if used_local:
+            providers_used.append("local")
         return {
             "profile": prof["name"],
             "seed": eff_seed,
             "mood": eff_mood,
+            "providers_used": providers_used,
+            "deezer_used": used_deezer,
+            "deezer_error": deezer_error,
+            "listenbrainz_used": used_listenbrainz,
+            "listenbrainz_error": listenbrainz_error,
             "lastfm_configured": bool(api_key),
             "lastfm_used": used_lastfm,
             "lastfm_error": lastfm_error,
@@ -1873,6 +2221,7 @@ class WaveEngine:
                     selected_profile = p
                     break
 
+        rec_source = "deezer+listenbrainz+lastfm" if cfg["lastfm_api_key"] else "deezer+listenbrainz"
         return {
             "ok": True,
             "db_ready": True,
@@ -1881,6 +2230,8 @@ class WaveEngine:
             "ma_error": ma_error,
             "has_ma_token": bool(cfg["ma_token"]),
             "has_lastfm_api_key": bool(cfg["lastfm_api_key"]),
+            "recommendation_source": rec_source,
+            "free_providers": ["deezer", "listenbrainz"],
             "players": players,
             "profiles": profiles,
             "selected_profile": selected_profile,

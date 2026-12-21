@@ -620,7 +620,7 @@ HTML_PAGE = """<!doctype html>
         <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center">
           <strong style="font-size:15px">Моя волна</strong>
           <span class="status-pill" id="wMaPill">MA: проверка...</span>
-          <span class="status-pill" id="wLfmPill">Last.fm: проверка...</span>
+          <span class="status-pill ok" id="wLfmPill">Подбор: Deezer + ListenBrainz</span>
         </div>
         <span class="hint" id="wStatsLine" style="margin:0"></span>
       </div>
@@ -679,8 +679,9 @@ HTML_PAGE = """<!doctype html>
         <label>MA Token <span id="wCfgMaTokenStatus" class="hint"></span></label>
         <input id="wCfgMaToken" type="password" placeholder="Оставьте пустым, чтобы не менять">
         <div class="hint">При смене адреса/порта MA старый токен сбрасывается автоматически.</div>
-        <label>Last.fm API Key <span id="wCfgLfmStatus" class="hint"></span></label>
-        <input id="wCfgLfmKey" type="password" placeholder="Оставьте пустым, чтобы не менять">
+        <label>Last.fm API Key <span class="hint">(необязательно; по умолчанию работают Deezer + ListenBrainz)</span> <span id="wCfgLfmStatus" class="hint"></span></label>
+        <input id="wCfgLfmKey" type="password" placeholder="Можно оставить пустым — новые ключи Last.fm требуют Pro">
+        <div class="hint">Без ключа автоматически используются бесплатные Deezer Public API и ListenBrainz/MusicBrainz.</div>
         <div class="btn-row">
           <button class="primary" onclick="waveSaveSettings()">💾 Сохранить настройки</button>
           <button onclick="waveClearToken()">Очистить MA Token</button>
@@ -1062,11 +1063,11 @@ function updateWavePills(st) {
   }
   const lfmPill = document.getElementById('wLfmPill');
   if (st.has_lastfm_api_key) {
-    lfmPill.textContent = 'Last.fm: ключ задан';
+    lfmPill.textContent = 'Подбор: Deezer + ListenBrainz + Last.fm';
     lfmPill.className = 'status-pill ok';
   } else {
-    lfmPill.textContent = 'Last.fm: локальный режим';
-    lfmPill.className = 'status-pill warn';
+    lfmPill.textContent = 'Подбор: Deezer + ListenBrainz (без ключей)';
+    lfmPill.className = 'status-pill ok';
   }
 }
 
