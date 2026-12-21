@@ -1,0 +1,1887 @@
+"""Hybrid local 'My Wave' recommendation engine for ha_mcp_speakers.
+
+Stores profiles, feedback, artist weights, playlists, sessions, and settings in
+SQLite (/data/wave.db) using WAL mode, schema migrations, and BEGIN IMMEDIATE
+write retries. Integrates with Last.fm (optional API key, LRU TTL cache, safe
+fallback to local DB) and Music Assistant WebSocket API (persistent background
+event loop, optional token auth pinned to MA origin, circuit breaker).
+"""
+
+from __future__ import annotations
+
+import asyncio
+from collections import OrderedDict
+from datetime import datetime, timezone
+import hashlib
+import ipaddress
+import json
+import os
+import random
+import re
+import shutil
+import sqlite3
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+from typing import Any, Coroutine, Optional
+
+try:
+    import websockets
+except ImportError:  # pragma: no cover - optional only during isolated tests
+    websockets = None  # type: ignore[assignment]
+
+
+DEFAULT_DB_PATH = "/data/wave.db"
+DEFAULT_OPTIONS_PATH = "/data/options.json"
+DEFAULT_MA_URL = "http://192.168.100.5:8095"
+LASTFM_API_BASE = "https://ws.audioscrobbler.com/2.0/"
+SCHEMA_VERSION = 1
+
+DEFAULT_PROFILES = ("Виталий", "Алёна", "Макс", "Таня", "Дом")
+ALLOWED_FEEDBACK_ACTIONS = ("like", "dislike", "skip", "play")
+WEIGHT_DELTAS = {
+    "like": 2.0,
+    "play": 0.2,
+    "skip": -0.5,
+    "dislike": -3.0,
+}
+WEIGHT_MIN = -5.0
+WEIGHT_MAX = 10.0
+
+RECENT_EXCLUDE_LIMIT = 20
+MAX_PLAYLIST_ITEMS = 500
+MAX_TEXT_LEN = 200
+MAX_DESC_LEN = 500
+MAX_SETTING_LEN = 2048
+MAX_LASTFM_RESPONSE_BYTES = 512 * 1024
+LASTFM_CACHE_MAX_ENTRIES = 500
+LASTFM_CACHE_MAX_BYTES = 2 * 1024 * 1024
+LASTFM_CACHE_TTL_SECONDS = 3600.0
+LASTFM_TIMEOUT_SECONDS = 4.0
+
+MA_WS_TIMEOUT_SECONDS = 8.0
+MA_CB_THRESHOLD = 3
+MA_CB_COOLDOWN_SECONDS = 20.0
+MA_RECONNECT_BASE_SECONDS = 0.5
+MA_RECONNECT_MAX_SECONDS = 30.0
+
+# Reject arbitrary direct network/file schemes when dispatching play_media to MA.
+DISALLOWED_MEDIA_SCHEMES = {"http", "https", "file", "ftp", "ftps", "sftp", "smb", "data", "javascript"}
+
+
+def _utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def normalize_key(text: str) -> str:
+    cleaned = re.sub(r"\s+", " ", (text or "").strip().lower())
+    return cleaned
+
+
+def make_track_key(artist: str, track: str) -> str:
+    return f"{normalize_key(artist)}::{normalize_key(track)}"
+
+
+def _clean_text(value: Any, max_len: int = MAX_TEXT_LEN) -> str:
+    if value is None:
+        return ""
+    s = str(value).replace("\x00", "").replace("\r", " ").replace("\n", " ").strip()
+    return s[:max_len]
+
+
+def _sanitize_error(exc: Any, secrets: tuple[str, ...] = ()) -> str:
+    """Return a concise, secret-free error description safe for logs/UI."""
+    if isinstance(exc, urllib.error.HTTPError):
+        return f"HTTPError({exc.code})"
+    if isinstance(exc, urllib.error.URLError):
+        return f"URLError({type(exc.reason).__name__})"
+    msg = f"{type(exc).__name__}"
+    raw = str(exc) if exc is not None else ""
+    # Strip query strings and secret tokens from any message.
+    if raw:
+        raw = re.sub(r"https?://\S+", "[url]", raw)
+        raw = re.sub(r"(?i)(api_key|token|authorization)=([^&\s\"']+)", r"\1=[redacted]", raw)
+        for sec in secrets:
+            if sec and len(sec) >= 4:
+                raw = raw.replace(sec, "[redacted]")
+        raw = raw.replace("\r", " ").replace("\n", " ").strip()[:160]
+        if raw:
+            msg = f"{msg}: {raw}"
+    return msg
+
+
+def validate_ma_url(url: str) -> tuple[bool, str, str]:
+    """Validate MA base URL and return (ok, normalized_http_url, origin_or_error).
+
+    Only http/https schemes without userinfo, query, or fragment are allowed.
+    Private LAN IP addresses and hostnames are intentionally permitted.
+    """
+    raw = _clean_text(url, MAX_SETTING_LEN)
+    if not raw:
+        return False, "", "MA URL не может быть пустым"
+    parsed = urllib.parse.urlsplit(raw)
+    scheme = parsed.scheme.lower()
+    if scheme not in ("http", "https"):
+        return False, "", "Разрешены только схемы http:// или https://"
+    if parsed.username or parsed.password:
+        return False, "", "Логин/пароль в URL запрещены"
+    if parsed.query or parsed.fragment:
+        return False, "", "Query-параметры и фрагменты в MA URL запрещены"
+    host = parsed.hostname
+    if not host:
+        return False, "", "Не указан хост в MA URL"
+    # Validate host format (IP or hostname label chars only).
+    try:
+        ip_obj = ipaddress.ip_address(host)
+        host_fmt = f"[{ip_obj.compressed}]" if ip_obj.version == 6 else ip_obj.compressed
+    except ValueError:
+        if not re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?", host):
+            return False, "", "Некорректный хост в MA URL"
+        host_fmt = host.lower()
+    try:
+        port = parsed.port
+    except ValueError:
+        return False, "", "Некорректный порт в MA URL"
+    if port is not None and not (1 <= port <= 65535):
+        return False, "", "Порт должен быть в диапазоне 1..65535"
+
+    default_port = 443 if scheme == "https" else 80
+    origin_port = port if port is not None else default_port
+    netloc = f"{host_fmt}:{port}" if port is not None else host_fmt
+    path = parsed.path.rstrip("/")
+    if path and not re.fullmatch(r"/[A-Za-z0-9._/-]*", path):
+        return False, "", "Некорректный путь в MA URL"
+    normalized = f"{scheme}://{netloc}{path}"
+    origin = f"{scheme}://{host_fmt}:{origin_port}"
+    return True, normalized, origin
+
+
+def http_url_to_ws(ma_url: str) -> str:
+    ok, normalized, _ = validate_ma_url(ma_url)
+    if not ok:
+        raise ValueError("Invalid MA URL")
+    parsed = urllib.parse.urlsplit(normalized)
+    ws_scheme = "wss" if parsed.scheme == "https" else "ws"
+    base_path = parsed.path.rstrip("/")
+    ws_path = base_path if base_path.endswith("/ws") else f"{base_path}/ws"
+    return urllib.parse.urlunsplit((ws_scheme, parsed.netloc, ws_path, "", ""))
+
+
+def is_safe_ma_uri(uri: str) -> bool:
+    """Allow only MA provider URIs (block raw http/file/smb/script/relative URLs)."""
+    if not uri or not isinstance(uri, str):
+        return False
+    # Strip control/non-printable characters before inspecting scheme.
+    cleaned = "".join(ch for ch in uri if ch.isprintable()).strip()
+    if not cleaned or len(cleaned) > 512:
+        return False
+    if cleaned.startswith(("/", "\\")):
+        return False
+    # Reject any whitespace inside the scheme/prefix before '://'.
+    if "://" not in cleaned:
+        return False
+    scheme = cleaned.split("://", 1)[0].lower()
+    if not re.fullmatch(r"[a-z][a-z0-9_+-]*", scheme):
+        return False
+    return scheme not in DISALLOWED_MEDIA_SCHEMES
+
+
+def _parse_seed(seed: str) -> tuple[str, str]:
+    """Split optional seed string like 'Artist - Track' into (artist, track)."""
+    cleaned = _clean_text(seed, MAX_TEXT_LEN)
+    if not cleaned:
+        return "", ""
+    for sep in (" — ", " – ", " - "):
+        if sep in cleaned:
+            left, right = cleaned.split(sep, 1)
+            if left.strip() and right.strip():
+                return left.strip(), right.strip()
+    return cleaned, ""
+
+
+class _LRUCache:
+    """Thread-safe bounded LRU + byte-budget + TTL cache."""
+
+    def __init__(
+        self,
+        max_entries: int = LASTFM_CACHE_MAX_ENTRIES,
+        max_bytes: int = LASTFM_CACHE_MAX_BYTES,
+        ttl_seconds: float = LASTFM_CACHE_TTL_SECONDS,
+    ) -> None:
+        self._max_entries = max_entries
+        self._max_bytes = max_bytes
+        self._ttl = ttl_seconds
+        self._lock = threading.Lock()
+        self._store: OrderedDict[str, tuple[float, int, Any]] = OrderedDict()
+        self._total_bytes = 0
+
+    def get(self, key: str) -> Any:
+        now = time.monotonic()
+        with self._lock:
+            item = self._store.get(key)
+            if item is None:
+                return None
+            expires_at, size, value = item
+            if now >= expires_at:
+                del self._store[key]
+                self._total_bytes -= size
+                return None
+            self._store.move_to_end(key)
+            return value
+
+    def set(self, key: str, value: Any) -> None:
+        try:
+            size = len(json.dumps(value, ensure_ascii=False).encode("utf-8"))
+        except Exception:
+            return
+        if size > self._max_bytes:
+            return
+        expires_at = time.monotonic() + self._ttl
+        with self._lock:
+            old = self._store.pop(key, None)
+            if old is not None:
+                self._total_bytes -= old[1]
+            self._store[key] = (expires_at, size, value)
+            self._total_bytes += size
+            while len(self._store) > self._max_entries or self._total_bytes > self._max_bytes:
+                _, (_, removed_size, _) = self._store.popitem(last=False)
+                self._total_bytes -= removed_size
+
+    def clear(self) -> None:
+        with self._lock:
+            self._store.clear()
+            self._total_bytes = 0
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise urllib.error.HTTPError(req.full_url, code, "Redirect blocked", headers, fp)
+
+
+class LastFmClient:
+    """Minimal Last.fm REST client using stdlib urllib with bounded LRU cache."""
+
+    def __init__(
+        self,
+        timeout: float = LASTFM_TIMEOUT_SECONDS,
+        opener: Any = None,
+        cache: Optional[_LRUCache] = None,
+    ) -> None:
+        self._timeout = timeout
+        self._opener = opener or urllib.request.build_opener(_NoRedirectHandler())
+        self._cache = cache or _LRUCache()
+
+    def _call(self, api_key: str, method: str, params: dict[str, Any]) -> tuple[Optional[dict[str, Any]], Optional[str]]:
+        if not api_key:
+            return None, "missing_api_key"
+        key_tag = hashlib.sha256(api_key.encode("utf-8", errors="ignore")).hexdigest()[:8]
+        cache_key = json.dumps([key_tag, method, sorted((str(k), str(v)) for k, v in params.items())], ensure_ascii=False)
+        cached = self._cache.get(cache_key)
+        if cached is not None:
+            return cached, None
+
+        query = {
+            "method": method,
+            "api_key": api_key,
+            "format": "json",
+            **params,
+        }
+        url = f"{LASTFM_API_BASE}?{urllib.parse.urlencode(query)}"
+        req = urllib.request.Request(
+            url,
+            method="GET",
+            headers={"User-Agent": "ha-mcp-speakers-wave/1.2.0"},
+        )
+        try:
+            with self._opener.open(req, timeout=self._timeout) as resp:
+                raw_bytes = resp.read(MAX_LASTFM_RESPONSE_BYTES + 1)
+                if len(raw_bytes) > MAX_LASTFM_RESPONSE_BYTES:
+                    return None, "response_too_large"
+                data = json.loads(raw_bytes.decode("utf-8", errors="replace"))
+        except Exception as exc:
+            return None, _sanitize_error(exc, (api_key,))
+
+        if not isinstance(data, dict):
+            return None, "invalid_json"
+        if "error" in data:
+            code = data.get("error")
+            return None, f"lastfm_error_{code}"
+        self._cache.set(cache_key, data)
+        return data, None
+
+    def track_get_similar(self, api_key: str, artist: str, track: str, limit: int = 20) -> tuple[list[dict[str, Any]], Optional[str]]:
+        data, err = self._call(api_key, "track.getSimilar", {"artist": artist, "track": track, "limit": min(max(int(limit), 1), 50), "autocorrect": 1})
+        if err or not data:
+            return [], err
+        items = ((data.get("similartracks") or {}).get("track")) or []
+        if isinstance(items, dict):
+            items = [items]
+        out: list[dict[str, Any]] = []
+        for it in items:
+            if not isinstance(it, dict):
+                continue
+            t_name = _clean_text(it.get("name"))
+            art_obj = it.get("artist")
+            a_name = _clean_text(art_obj.get("name") if isinstance(art_obj, dict) else art_obj)
+            if t_name and a_name:
+                try:
+                    match = float(it.get("match") or 0.5)
+                except (TypeError, ValueError):
+                    match = 0.5
+                out.append({"artist": a_name, "track": t_name, "score": max(0.0, min(match, 1.0)), "source": "lastfm_track_similar"})
+        return out, None
+
+    def artist_get_similar(self, api_key: str, artist: str, limit: int = 10) -> tuple[list[dict[str, Any]], Optional[str]]:
+        data, err = self._call(api_key, "artist.getSimilar", {"artist": artist, "limit": min(max(int(limit), 1), 30), "autocorrect": 1})
+        if err or not data:
+            return [], err
+        items = ((data.get("similarartists") or {}).get("artist")) or []
+        if isinstance(items, dict):
+            items = [items]
+        out: list[dict[str, Any]] = []
+        for it in items:
+            if not isinstance(it, dict):
+                continue
+            a_name = _clean_text(it.get("name"))
+            if a_name:
+                try:
+                    match = float(it.get("match") or 0.5)
+                except (TypeError, ValueError):
+                    match = 0.5
+                out.append({"artist": a_name, "score": max(0.0, min(match, 1.0))})
+        return out, None
+
+    def artist_get_top_tracks(self, api_key: str, artist: str, limit: int = 10) -> tuple[list[dict[str, Any]], Optional[str]]:
+        data, err = self._call(api_key, "artist.getTopTracks", {"artist": artist, "limit": min(max(int(limit), 1), 30), "autocorrect": 1})
+        if err or not data:
+            return [], err
+        items = ((data.get("toptracks") or {}).get("track")) or []
+        if isinstance(items, dict):
+            items = [items]
+        out: list[dict[str, Any]] = []
+        for idx, it in enumerate(items):
+            if not isinstance(it, dict):
+                continue
+            t_name = _clean_text(it.get("name"))
+            art_obj = it.get("artist")
+            a_name = _clean_text(art_obj.get("name") if isinstance(art_obj, dict) else artist)
+            if t_name and a_name:
+                rank_score = max(0.2, 1.0 - idx * 0.05)
+                out.append({"artist": a_name, "track": t_name, "score": rank_score, "source": "lastfm_artist_top"})
+        return out, None
+
+    def track_get_top_tags(self, api_key: str, artist: str, track: str, limit: int = 10) -> tuple[list[str], Optional[str]]:
+        data, err = self._call(api_key, "track.getTopTags", {"artist": artist, "track": track, "autocorrect": 1})
+        if err or not data:
+            return [], err
+        items = ((data.get("toptags") or {}).get("tag")) or []
+        if isinstance(items, dict):
+            items = [items]
+        tags: list[str] = []
+        for it in items:
+            if not isinstance(it, dict):
+                continue
+            name = normalize_key(_clean_text(it.get("name"), 60))
+            if name and name not in tags:
+                tags.append(name)
+            if len(tags) >= limit:
+                break
+        return tags, None
+
+
+class MusicAssistantError(Exception):
+    def __init__(self, status: str, message: str) -> None:
+        super().__init__(message)
+        self.status = status
+        self.message = message
+
+
+def _ws_is_closed(ws: Any) -> bool:
+    if ws is None:
+        return True
+    closed = getattr(ws, "closed", None)
+    if isinstance(closed, bool):
+        return closed
+    state = getattr(ws, "state", None)
+    if state is not None:
+        name = getattr(state, "name", "")
+        if name:
+            return name != "OPEN"
+    return False
+
+
+class _MAWorker:
+    """Single background asyncio loop owning a persistent Music Assistant WS connection."""
+
+    def __init__(self, ws_connect: Any = None, timeout: float = MA_WS_TIMEOUT_SECONDS) -> None:
+        self._ws_connect = ws_connect
+        self._timeout = timeout
+        self._loop: Optional[asyncio.AbstractEventLoop] = None
+        self._thread: Optional[threading.Thread] = None
+        self._lock = threading.Lock()
+        self._state_lock = threading.RLock()
+        self._cmd_lock: Optional[asyncio.Lock] = None
+        self._ws: Any = None
+        self._conn_key: Optional[tuple[str, str]] = None
+        self._authenticated: bool = False
+        self._fail_count = 0
+        self._cb_open_until = 0.0
+        self._last_error = ""
+        self._last_status = "unknown"
+        self._stopping = False
+
+    def _ensure_loop(self) -> asyncio.AbstractEventLoop:
+        with self._lock:
+            if self._loop is not None and self._loop.is_running():
+                return self._loop
+            self._stopping = False
+            loop = asyncio.new_event_loop()
+            ready = threading.Event()
+
+            def _runner() -> None:
+                asyncio.set_event_loop(loop)
+                self._cmd_lock = asyncio.Lock()
+                ready.set()
+                try:
+                    loop.run_forever()
+                finally:
+                    pending = asyncio.all_tasks(loop)
+                    for t in pending:
+                        t.cancel()
+                    if pending:
+                        loop.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
+                    loop.close()
+
+            th = threading.Thread(target=_runner, name="wave-ma-loop", daemon=True)
+            th.start()
+            ready.wait(timeout=5.0)
+            self._loop = loop
+            self._thread = th
+            return loop
+
+    def run(self, coro: Coroutine[Any, Any, Any], timeout: Optional[float] = None) -> Any:
+        loop = self._ensure_loop()
+        fut = asyncio.run_coroutine_threadsafe(coro, loop)
+        return fut.result(timeout=timeout or (self._timeout + 4.0))
+
+    def reset_connection(self) -> None:
+        with self._state_lock:
+            self._fail_count = 0
+            self._cb_open_until = 0.0
+            self._last_status = "unknown"
+            self._last_error = ""
+        if self._loop is not None and self._loop.is_running():
+            try:
+                fut = asyncio.run_coroutine_threadsafe(self._close_ws(), self._loop)
+                fut.result(timeout=3.0)
+            except Exception:
+                pass
+
+    def close(self) -> None:
+        self._stopping = True
+        loop = self._loop
+        if loop is None:
+            return
+        if loop.is_running():
+            try:
+                fut = asyncio.run_coroutine_threadsafe(self._close_ws(), loop)
+                fut.result(timeout=3.0)
+            except Exception:
+                pass
+            loop.call_soon_threadsafe(loop.stop)
+        if self._thread is not None:
+            self._thread.join(timeout=3.0)
+        with self._lock:
+            self._loop = None
+            self._thread = None
+
+    async def _close_ws(self) -> None:
+        ws = self._ws
+        self._ws = None
+        self._conn_key = None
+        self._authenticated = False
+        if ws is not None:
+            try:
+                await asyncio.wait_for(ws.close(), timeout=2.0)
+            except Exception:
+                pass
+
+    async def _recv_for_id(self, ws: Any, message_id: str) -> dict[str, Any]:
+        deadline = time.monotonic() + self._timeout
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise asyncio.TimeoutError("MA WS response timeout")
+            raw = await asyncio.wait_for(ws.recv(), timeout=remaining)
+            if isinstance(raw, bytes):
+                raw = raw.decode("utf-8", errors="replace")
+            msg = json.loads(raw)
+            if not isinstance(msg, dict):
+                continue
+            # Skip unsolicited event frames that don't match our message_id.
+            if msg.get("message_id") == message_id:
+                return msg
+
+    async def _connect_and_auth(self, ws_url: str, token: str) -> Any:
+        connector = self._ws_connect
+        if connector is None:
+            if websockets is None:
+                raise MusicAssistantError("missing_dependency", "Пакет websockets не установлен")
+            connector = websockets.connect
+
+        kwargs: dict[str, Any] = {"max_size": 16 * 1024 * 1024}
+        try:
+            ws = await asyncio.wait_for(
+                connector(ws_url, open_timeout=self._timeout, close_timeout=2.0, **kwargs),
+                timeout=self._timeout + 1.0,
+            )
+        except TypeError:
+            # Compatibility with minimal mock connectors in tests.
+            ws = await asyncio.wait_for(connector(ws_url), timeout=self._timeout + 1.0)
+
+        # MA sends server info immediately upon WS connect.
+        try:
+            await asyncio.wait_for(ws.recv(), timeout=self._timeout)
+        except Exception as exc:
+            await self._safe_close_obj(ws)
+            raise MusicAssistantError("offline", f"Нет ответа приветствия MA: {_sanitize_error(exc, (token,))}") from exc
+
+        authenticated = False
+        if token:
+            auth_id = f"auth-{uuid.uuid4().hex[:10]}"
+            payload = {"message_id": auth_id, "command": "auth", "args": {"token": token}}
+            try:
+                await asyncio.wait_for(ws.send(json.dumps(payload)), timeout=self._timeout)
+                resp = await self._recv_for_id(ws, auth_id)
+            except Exception as exc:
+                await self._safe_close_obj(ws)
+                raise MusicAssistantError("offline", f"Ошибка авторизации MA: {_sanitize_error(exc, (token,))}") from exc
+            if resp.get("error_code") is not None:
+                await self._safe_close_obj(ws)
+                code = resp.get("error_code")
+                if code == 20:
+                    raise MusicAssistantError("auth_required", "Неверный или просроченный токен Music Assistant")
+                raise MusicAssistantError("auth_error", f"MA отклонил авторизацию (код {code})")
+            authenticated = True
+
+        self._ws = ws
+        self._conn_key = (ws_url, token)
+        self._authenticated = authenticated
+        return ws
+
+    async def _safe_close_obj(self, ws: Any) -> None:
+        try:
+            await asyncio.wait_for(ws.close(), timeout=2.0)
+        except Exception:
+            pass
+
+    async def send_command(self, ma_url: str, token: str, command: str, args: Optional[dict[str, Any]] = None) -> Any:
+        now = time.monotonic()
+        with self._state_lock:
+            cb_until = self._cb_open_until
+        if cb_until > now:
+            wait_s = int(cb_until - now) + 1
+            raise MusicAssistantError("circuit_open", f"Music Assistant временно недоступен (повтор через {wait_s} с)")
+
+        ws_url = http_url_to_ws(ma_url)
+        conn_key = (ws_url, token)
+        if self._cmd_lock is None:
+            self._cmd_lock = asyncio.Lock()
+
+        async with self._cmd_lock:
+            try:
+                if self._ws is None or _ws_is_closed(self._ws) or self._conn_key != conn_key:
+                    await self._close_ws()
+                    await self._connect_and_auth(ws_url, token)
+
+                msg_id = uuid.uuid4().hex[:12]
+                frame: dict[str, Any] = {"message_id": msg_id, "command": command}
+                if args:
+                    frame["args"] = args
+                await asyncio.wait_for(self._ws.send(json.dumps(frame)), timeout=self._timeout)
+                resp = await self._recv_for_id(self._ws, msg_id)
+
+                if resp.get("error_code") is not None:
+                    code = resp.get("error_code")
+                    if code == 20:
+                        with self._state_lock:
+                            self._last_status = "auth_required"
+                            self._last_error = "Нужен токен Music Assistant"
+                            self._fail_count = 0
+                            self._cb_open_until = 0.0
+                        raise MusicAssistantError(
+                            "auth_required",
+                            "Нужен токен Music Assistant (Settings → Profile → Security → Long-Lived Access Token)",
+                        )
+                    raise MusicAssistantError("ma_error", f"Ошибка MA API (код {code})")
+
+                with self._state_lock:
+                    self._fail_count = 0
+                    self._cb_open_until = 0.0
+                    self._last_status = "connected"
+                    self._last_error = ""
+                return resp.get("result")
+            except MusicAssistantError as exc:
+                if exc.status in ("auth_required", "auth_error"):
+                    with self._state_lock:
+                        self._last_status = exc.status
+                        self._last_error = exc.message
+                    raise
+                self._record_failure(exc.status, exc.message)
+                raise
+            except Exception as exc:
+                await self._close_ws()
+                err = _sanitize_error(exc, (token,))
+                msg = self._record_failure("offline", f"MA недоступен: {err}")
+                raise MusicAssistantError("offline", msg) from exc
+
+    def _record_failure(self, status: str, message: str) -> str:
+        with self._state_lock:
+            self._fail_count += 1
+            self._last_status = status
+            self._last_error = message
+            if self._fail_count >= MA_CB_THRESHOLD:
+                delay = min(
+                    MA_CB_COOLDOWN_SECONDS,
+                    MA_RECONNECT_BASE_SECONDS * (2 ** min(self._fail_count, 6)),
+                )
+                delay = max(delay, 5.0)
+                self._cb_open_until = time.monotonic() + delay + random.uniform(0.0, 2.0)
+            return self._last_error
+
+    def status_snapshot(self) -> dict[str, Any]:
+        with self._state_lock:
+            return {
+                "status": self._last_status,
+                "error": self._last_error,
+                "fail_count": self._fail_count,
+                "circuit_open": self._cb_open_until > time.monotonic(),
+            }
+
+
+class MusicAssistantClient:
+    """High-level wrapper over _MAWorker for Music Assistant commands."""
+
+    def __init__(self, ws_connect: Any = None, timeout: float = MA_WS_TIMEOUT_SECONDS) -> None:
+        self._worker = _MAWorker(ws_connect=ws_connect, timeout=timeout)
+
+    def call(self, ma_url: str, token: str, command: str, args: Optional[dict[str, Any]] = None) -> Any:
+        return self._worker.run(self._worker.send_command(ma_url, token, command, args))
+
+    def get_players(self, ma_url: str, token: str) -> list[dict[str, Any]]:
+        result = self.call(ma_url, token, "players/all")
+        if not isinstance(result, list):
+            return []
+        players: list[dict[str, Any]] = []
+        for p in result:
+            if not isinstance(p, dict):
+                continue
+            pid = _clean_text(p.get("player_id"), 120)
+            if not pid:
+                continue
+            players.append({
+                "player_id": pid,
+                "name": _clean_text(p.get("display_name") or p.get("name") or pid, 120),
+                "available": bool(p.get("available", True)),
+                "enabled": bool(p.get("enabled", True)),
+                "state": _clean_text(p.get("state") or "", 40),
+                "provider": _clean_text(p.get("provider") or "", 60),
+            })
+        return players
+
+    def search_track(self, ma_url: str, token: str, artist: str, track: str, limit: int = 5) -> Optional[dict[str, Any]]:
+        query = f"{artist} {track}".strip()
+        if not query:
+            return None
+        res = self.call(
+            ma_url,
+            token,
+            "music/search",
+            {"search_query": query, "media_types": ["track"], "limit": min(max(int(limit), 1), 10)},
+        )
+        tracks = res.get("tracks") if isinstance(res, dict) else (res if isinstance(res, list) else [])
+        if not isinstance(tracks, list) or not tracks:
+            return None
+        want_artist = normalize_key(artist)
+        want_track = normalize_key(track)
+        best = None
+        best_rank = -1
+        for t in tracks:
+            if not isinstance(t, dict):
+                continue
+            uri = _clean_text(t.get("uri"), 512)
+            if not is_safe_ma_uri(uri):
+                continue
+            t_name = _clean_text(t.get("name"))
+            artists = t.get("artists") or []
+            a_names = [
+                _clean_text(a.get("name") if isinstance(a, dict) else a)
+                for a in artists
+            ]
+            t_norm = normalize_key(t_name)
+            a_norm = " ".join(normalize_key(a) for a in a_names if a)
+            rank = 0
+            if want_track and want_track in t_norm:
+                rank += 2
+            if want_artist and want_artist in a_norm:
+                rank += 2
+            if rank > best_rank:
+                best_rank = rank
+                best = {
+                    "uri": uri,
+                    "artist": a_names[0] if a_names and a_names[0] else artist,
+                    "track": t_name or track,
+                    "provider": _clean_text(t.get("provider") or "", 60),
+                }
+        return best
+
+    def play_media(self, ma_url: str, token: str, queue_id: str, uri: str) -> Any:
+        if not is_safe_ma_uri(uri):
+            raise MusicAssistantError("invalid_uri", "Недопустимый URI медиа")
+        return self.call(
+            ma_url,
+            token,
+            "player_queues/play_media",
+            {"queue_id": queue_id, "media": [uri], "option": "play"},
+        )
+
+    def next_track(self, ma_url: str, token: str, queue_id: str) -> Any:
+        return self.call(ma_url, token, "player_queues/next", {"queue_id": queue_id})
+
+    def reset(self) -> None:
+        self._worker.reset_connection()
+
+    def close(self) -> None:
+        self._worker.close()
+
+    def status_snapshot(self) -> dict[str, Any]:
+        return self._worker.status_snapshot()
+
+
+class WaveEngine:
+    """Thread- and multi-process-safe local 'My Wave' recommendation engine."""
+
+    def __init__(
+        self,
+        db_path: Optional[str] = None,
+        options_path: Optional[str] = None,
+        lastfm_client: Optional[LastFmClient] = None,
+        ma_client: Optional[MusicAssistantClient] = None,
+        rng: Optional[random.Random] = None,
+    ) -> None:
+        self.db_path = db_path or os.environ.get("WAVE_DB_PATH") or DEFAULT_DB_PATH
+        self.options_path = options_path or os.environ.get("HA_OPTIONS_PATH") or DEFAULT_OPTIONS_PATH
+        self.lastfm = lastfm_client or LastFmClient()
+        self.ma = ma_client or MusicAssistantClient()
+        self._fixed_rng = rng
+        self._rng_local = threading.local()
+        self._lock = threading.RLock()
+        self._init_db()
+
+    def _get_rng(self) -> random.Random:
+        if self._fixed_rng is not None:
+            return self._fixed_rng
+        r = getattr(self._rng_local, "rng", None)
+        if r is None:
+            r = self._rng_local.rng = random.Random()
+        return r
+
+    def _connect(self) -> sqlite3.Connection:
+        parent = os.path.dirname(os.path.abspath(self.db_path))
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        conn = sqlite3.connect(self.db_path, timeout=5.0, isolation_level=None)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA busy_timeout=5000")
+        conn.execute("PRAGMA foreign_keys=ON")
+        conn.execute("PRAGMA wal_autocheckpoint=100")
+        return conn
+
+    def _secure_db_files(self) -> None:
+        for suffix in ("", "-wal", "-shm"):
+            p = f"{self.db_path}{suffix}"
+            if os.path.isfile(p):
+                try:
+                    os.chmod(p, 0o600)
+                except OSError:
+                    pass
+
+    def _run_write(self, fn):
+        """Execute a write transaction with BEGIN IMMEDIATE and retry on SQLITE_BUSY."""
+        last_err: Optional[Exception] = None
+        for attempt in range(6):
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                result = fn(conn)
+                conn.execute("COMMIT")
+                return result
+            except sqlite3.OperationalError as exc:
+                try:
+                    conn.execute("ROLLBACK")
+                except sqlite3.Error:
+                    pass
+                if "locked" in str(exc).lower() or "busy" in str(exc).lower():
+                    last_err = exc
+                    time.sleep(0.05 * (2 ** attempt) + self._get_rng().uniform(0.0, 0.03))
+                    continue
+                raise
+            except Exception:
+                try:
+                    conn.execute("ROLLBACK")
+                except sqlite3.Error:
+                    pass
+                raise
+            finally:
+                conn.close()
+        raise last_err or sqlite3.OperationalError("SQLite write retries exhausted")
+
+    def _run_read(self, fn):
+        conn = self._connect()
+        try:
+            return fn(conn)
+        finally:
+            conn.close()
+
+    def _load_options_defaults(self) -> dict[str, str]:
+        defaults = {
+            "ma_url": DEFAULT_MA_URL,
+            "ma_token": "",
+            "lastfm_api_key": "",
+        }
+        if self.options_path and os.path.isfile(self.options_path):
+            try:
+                with open(self.options_path, "r", encoding="utf-8") as f:
+                    raw = json.load(f)
+                if isinstance(raw, dict):
+                    for k in ("ma_url", "ma_token", "lastfm_api_key"):
+                        val = _clean_text(raw.get(k), MAX_SETTING_LEN)
+                        if val:
+                            defaults[k] = val
+            except Exception:
+                pass
+        return defaults
+
+    def _init_db(self) -> None:
+        with self._lock:
+            old_umask = os.umask(0o077)
+            try:
+                conn = self._connect()
+                try:
+                    conn.execute("PRAGMA journal_mode=WAL")
+                    ver = int(conn.execute("PRAGMA user_version").fetchone()[0])
+                    if 0 < ver < SCHEMA_VERSION and os.path.isfile(self.db_path):
+                        bak_path = f"{self.db_path}.bak-v{ver}"
+                        if not os.path.exists(bak_path):
+                            tmp_bak = f"{bak_path}.tmp-{os.getpid()}"
+                            with open(self.db_path, "rb") as src, open(tmp_bak, "wb") as dst:
+                                shutil.copyfileobj(src, dst)
+                                dst.flush()
+                                os.fsync(dst.fileno())
+                            os.replace(tmp_bak, bak_path)
+                            try:
+                                os.chmod(bak_path, 0o600)
+                            except OSError:
+                                pass
+                finally:
+                    conn.close()
+
+                opts = self._load_options_defaults()
+                now = _utc_now()
+
+                def _migrate(c: sqlite3.Connection) -> None:
+                    c.execute(
+                        """
+                        CREATE TABLE IF NOT EXISTS profiles (
+                            id INTEGER PRIMARY KEY AUTOINCREMENT,
+                            name TEXT NOT NULL UNIQUE,
+                            created_at TEXT NOT NULL
+                        )
+                        """
+                    )
+                    c.execute(
+                        """
+                        CREATE TABLE IF NOT EXISTS feedback (
+                            id INTEGER PRIMARY KEY AUTOINCREMENT,
+                            profile_id INTEGER NOT NULL,
+                            artist TEXT NOT NULL,
+                            track TEXT NOT NULL,
+                            track_key TEXT NOT NULL,
+                            action TEXT NOT NULL CHECK(action IN ('like', 'dislike', 'skip', 'play')),
+                            mood TEXT NOT NULL DEFAULT '',
+                            created_at TEXT NOT NULL,
+                            FOREIGN KEY (profile_id) REFERENCES profiles(id) ON DELETE CASCADE
+                        )
+                        """
+                    )
+                    c.execute("CREATE INDEX IF NOT EXISTS idx_feedback_profile_track ON feedback(profile_id, track_key)")
+                    c.execute("CREATE INDEX IF NOT EXISTS idx_feedback_profile_created ON feedback(profile_id, id DESC)")
+                    c.execute(
+                        """
+                        CREATE TABLE IF NOT EXISTS artist_weights (
+                            profile_id INTEGER NOT NULL,
+                            artist_key TEXT NOT NULL,
+                            artist_name TEXT NOT NULL,
+                            weight REAL NOT NULL DEFAULT 0.0,
+                            updated_at TEXT NOT NULL,
+                            PRIMARY KEY (profile_id, artist_key),
+                            FOREIGN KEY (profile_id) REFERENCES profiles(id) ON DELETE CASCADE
+                        )
+                        """
+                    )
+                    c.execute(
+                        """
+                        CREATE TABLE IF NOT EXISTS playlists (
+                            id INTEGER PRIMARY KEY AUTOINCREMENT,
+                            profile_id INTEGER NOT NULL,
+                            name TEXT NOT NULL,
+                            description TEXT NOT NULL DEFAULT '',
+                            created_at TEXT NOT NULL,
+                            updated_at TEXT NOT NULL,
+                            FOREIGN KEY (profile_id) REFERENCES profiles(id) ON DELETE CASCADE
+                        )
+                        """
+                    )
+                    c.execute(
+                        """
+                        CREATE TABLE IF NOT EXISTS playlist_items (
+                            id INTEGER PRIMARY KEY AUTOINCREMENT,
+                            playlist_id INTEGER NOT NULL,
+                            artist TEXT NOT NULL,
+                            track TEXT NOT NULL,
+                            uri TEXT NOT NULL DEFAULT '',
+                            source TEXT NOT NULL DEFAULT '',
+                            position INTEGER NOT NULL DEFAULT 0,
+                            added_at TEXT NOT NULL,
+                            FOREIGN KEY (playlist_id) REFERENCES playlists(id) ON DELETE CASCADE
+                        )
+                        """
+                    )
+                    c.execute(
+                        """
+                        CREATE TABLE IF NOT EXISTS settings (
+                            key TEXT PRIMARY KEY,
+                            value TEXT NOT NULL,
+                            updated_at TEXT NOT NULL
+                        )
+                        """
+                    )
+                    c.execute(
+                        """
+                        CREATE TABLE IF NOT EXISTS wave_sessions (
+                            profile_id INTEGER PRIMARY KEY,
+                            player_id TEXT NOT NULL DEFAULT '',
+                            player_name TEXT NOT NULL DEFAULT '',
+                            seed TEXT NOT NULL DEFAULT '',
+                            mood TEXT NOT NULL DEFAULT '',
+                            current_artist TEXT NOT NULL DEFAULT '',
+                            current_track TEXT NOT NULL DEFAULT '',
+                            current_uri TEXT NOT NULL DEFAULT '',
+                            source TEXT NOT NULL DEFAULT '',
+                            updated_at TEXT NOT NULL,
+                            FOREIGN KEY (profile_id) REFERENCES profiles(id) ON DELETE CASCADE
+                        )
+                        """
+                    )
+                    for name in DEFAULT_PROFILES:
+                        c.execute(
+                            "INSERT OR IGNORE INTO profiles (name, created_at) VALUES (?, ?)",
+                            (name, now),
+                        )
+
+                    # Seed settings only when key is absent in SQLite.
+                    ma_ok, ma_norm, ma_origin = validate_ma_url(opts["ma_url"])
+                    if not ma_ok:
+                        ma_norm = DEFAULT_MA_URL
+                        _, _, ma_origin = validate_ma_url(ma_norm)
+                    seed_settings = {
+                        "ma_url": ma_norm,
+                        "ma_token": opts["ma_token"],
+                        "ma_token_origin": ma_origin if opts["ma_token"] else "",
+                        "lastfm_api_key": opts["lastfm_api_key"],
+                    }
+                    for k, v in seed_settings.items():
+                        c.execute(
+                            "INSERT OR IGNORE INTO settings (key, value, updated_at) VALUES (?, ?, ?)",
+                            (k, v, now),
+                        )
+                    c.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+
+                self._run_write(_migrate)
+                self._secure_db_files()
+            finally:
+                os.umask(old_umask)
+
+    def close(self) -> None:
+        try:
+            self.ma.close()
+        finally:
+            try:
+                conn = self._connect()
+                try:
+                    conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                finally:
+                    conn.close()
+            except Exception:
+                pass
+
+    # ------------------------------------------------------------------
+    # Settings (single DB truth with origin pinning for ma_token)
+    # ------------------------------------------------------------------
+    def _get_raw_settings(self) -> dict[str, str]:
+        def _read(c: sqlite3.Connection) -> dict[str, str]:
+            rows = c.execute("SELECT key, value FROM settings").fetchall()
+            data = {r["key"]: r["value"] for r in rows}
+            return data
+
+        data = self._run_read(_read)
+        ma_url = data.get("ma_url") or DEFAULT_MA_URL
+        ok, norm_url, cur_origin = validate_ma_url(ma_url)
+        if not ok:
+            norm_url = DEFAULT_MA_URL
+            _, _, cur_origin = validate_ma_url(norm_url)
+        return {
+            "ma_url": norm_url,
+            "ma_origin": cur_origin,
+            "ma_token": data.get("ma_token") or "",
+            "ma_token_origin": data.get("ma_token_origin") or "",
+            "lastfm_api_key": data.get("lastfm_api_key") or "",
+        }
+
+    def _effective_ma_token(self, cfg: dict[str, str]) -> str:
+        token = cfg.get("ma_token") or ""
+        if not token:
+            return ""
+        pinned = cfg.get("ma_token_origin") or ""
+        if not pinned or pinned != cfg.get("ma_origin"):
+            # Origin mismatch: never exfiltrate token to a different host/port.
+            return ""
+        return token
+
+    def get_public_settings(self) -> dict[str, Any]:
+        cfg = self._get_raw_settings()
+        token_ok = bool(self._effective_ma_token(cfg))
+        return {
+            "ma_url": cfg["ma_url"],
+            "ma_url_is_https": cfg["ma_url"].startswith("https://"),
+            "has_ma_token": bool(cfg["ma_token"]),
+            "ma_token_origin_matches": token_ok if cfg["ma_token"] else True,
+            "has_lastfm_api_key": bool(cfg["lastfm_api_key"]),
+        }
+
+    def update_settings(self, payload: dict[str, Any]) -> dict[str, Any]:
+        if not isinstance(payload, dict):
+            raise ValueError("Некорректный формат настроек")
+        now = _utc_now()
+        reset_ma = False
+
+        def _write(c: sqlite3.Connection) -> dict[str, Any]:
+            nonlocal reset_ma
+            rows = c.execute("SELECT key, value FROM settings").fetchall()
+            cur = {r["key"]: r["value"] for r in rows}
+
+            old_url = cur.get("ma_url") or DEFAULT_MA_URL
+            _, _, old_origin = validate_ma_url(old_url)
+            new_url = old_url
+            new_origin = old_origin
+            origin_changed = False
+
+            if "ma_url" in payload and payload["ma_url"] is not None:
+                ok, norm, err_or_origin = validate_ma_url(str(payload["ma_url"]))
+                if not ok:
+                    raise ValueError(err_or_origin)
+                new_url = norm
+                new_origin = err_or_origin
+                if new_origin != old_origin:
+                    origin_changed = True
+                if new_url != old_url:
+                    reset_ma = True
+                c.execute(
+                    "INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?) "
+                    "ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at",
+                    ("ma_url", new_url, now),
+                )
+
+            token_cleared_by_origin = False
+            if payload.get("clear_ma_token"):
+                c.execute(
+                    "INSERT INTO settings (key, value, updated_at) VALUES (?, '', ?) "
+                    "ON CONFLICT(key) DO UPDATE SET value='', updated_at=excluded.updated_at",
+                    ("ma_token", now),
+                )
+                c.execute(
+                    "INSERT INTO settings (key, value, updated_at) VALUES (?, '', ?) "
+                    "ON CONFLICT(key) DO UPDATE SET value='', updated_at=excluded.updated_at",
+                    ("ma_token_origin", now),
+                )
+                reset_ma = True
+            elif "ma_token" in payload and _clean_text(payload.get("ma_token"), MAX_SETTING_LEN):
+                new_token = _clean_text(payload.get("ma_token"), MAX_SETTING_LEN)
+                c.execute(
+                    "INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?) "
+                    "ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at",
+                    ("ma_token", new_token, now),
+                )
+                c.execute(
+                    "INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?) "
+                    "ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at",
+                    ("ma_token_origin", new_origin, now),
+                )
+                reset_ma = True
+            elif origin_changed and cur.get("ma_token"):
+                # Critical defense: changing MA origin wipes previously stored token.
+                c.execute(
+                    "INSERT INTO settings (key, value, updated_at) VALUES (?, '', ?) "
+                    "ON CONFLICT(key) DO UPDATE SET value='', updated_at=excluded.updated_at",
+                    ("ma_token", now),
+                )
+                c.execute(
+                    "INSERT INTO settings (key, value, updated_at) VALUES (?, '', ?) "
+                    "ON CONFLICT(key) DO UPDATE SET value='', updated_at=excluded.updated_at",
+                    ("ma_token_origin", now),
+                )
+                token_cleared_by_origin = True
+                reset_ma = True
+
+            if payload.get("clear_lastfm_api_key"):
+                c.execute(
+                    "INSERT INTO settings (key, value, updated_at) VALUES (?, '', ?) "
+                    "ON CONFLICT(key) DO UPDATE SET value='', updated_at=excluded.updated_at",
+                    ("lastfm_api_key", now),
+                )
+            elif "lastfm_api_key" in payload and _clean_text(payload.get("lastfm_api_key"), MAX_SETTING_LEN):
+                new_key = _clean_text(payload.get("lastfm_api_key"), MAX_SETTING_LEN)
+                c.execute(
+                    "INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?) "
+                    "ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at",
+                    ("lastfm_api_key", new_key, now),
+                )
+            return {"token_cleared_by_origin": token_cleared_by_origin}
+
+        meta = self._run_write(_write)
+        if reset_ma:
+            self.ma.reset()
+        res = self.get_public_settings()
+        res["token_cleared_by_origin"] = bool(meta.get("token_cleared_by_origin"))
+        return res
+
+    # ------------------------------------------------------------------
+    # Profiles
+    # ------------------------------------------------------------------
+    def _resolve_profile(self, conn: sqlite3.Connection, profile: Any) -> sqlite3.Row:
+        if profile is None or str(profile).strip() == "":
+            row = conn.execute("SELECT id, name, created_at FROM profiles WHERE name = ?", ("Дом",)).fetchone()
+            if row:
+                return row
+            row = conn.execute("SELECT id, name, created_at FROM profiles ORDER BY id LIMIT 1").fetchone()
+            if row:
+                return row
+            raise ValueError("Профили не найдены")
+        if isinstance(profile, int) or (isinstance(profile, str) and profile.isdigit()):
+            row = conn.execute("SELECT id, name, created_at FROM profiles WHERE id = ?", (int(profile),)).fetchone()
+            if row:
+                return row
+        name = _clean_text(profile, 80)
+        row = conn.execute("SELECT id, name, created_at FROM profiles WHERE lower(name) = lower(?)", (name,)).fetchone()
+        if row:
+            return row
+        # Fallback case-insensitive match via Python (handles Cyrillic casing reliably).
+        name_cf = name.casefold()
+        for r in conn.execute("SELECT id, name, created_at FROM profiles").fetchall():
+            if r["name"].casefold() == name_cf:
+                return r
+        raise ValueError(f"Профиль «{name}» не найден")
+
+    def list_profiles(self) -> list[dict[str, Any]]:
+        def _read(c: sqlite3.Connection) -> list[dict[str, Any]]:
+            profiles = c.execute("SELECT id, name, created_at FROM profiles ORDER BY id").fetchall()
+            out: list[dict[str, Any]] = []
+            for p in profiles:
+                pid = p["id"]
+                counts = c.execute(
+                    "SELECT action, COUNT(*) AS cnt FROM feedback WHERE profile_id = ? GROUP BY action",
+                    (pid,),
+                ).fetchall()
+                cmap = {r["action"]: int(r["cnt"]) for r in counts}
+                top_artists = c.execute(
+                    "SELECT artist_name, weight FROM artist_weights WHERE profile_id = ? AND weight > 0 "
+                    "ORDER BY weight DESC, updated_at DESC LIMIT 5",
+                    (pid,),
+                ).fetchall()
+                sess = c.execute(
+                    "SELECT player_id, player_name, seed, mood, current_artist, current_track, current_uri, source, updated_at "
+                    "FROM wave_sessions WHERE profile_id = ?",
+                    (pid,),
+                ).fetchone()
+                out.append({
+                    "id": pid,
+                    "name": p["name"],
+                    "created_at": p["created_at"],
+                    "stats": {
+                        "likes": cmap.get("like", 0),
+                        "dislikes": cmap.get("dislike", 0),
+                        "skips": cmap.get("skip", 0),
+                        "plays": cmap.get("play", 0),
+                    },
+                    "top_artists": [{"artist": r["artist_name"], "weight": round(float(r["weight"]), 2)} for r in top_artists],
+                    "session": dict(sess) if sess else None,
+                })
+            return out
+
+        return self._run_read(_read)
+
+    # ------------------------------------------------------------------
+    # Feedback & artist weights
+    # ------------------------------------------------------------------
+    def record_feedback(
+        self,
+        profile: Any,
+        action: str,
+        artist: str = "",
+        track: str = "",
+        mood: str = "",
+    ) -> dict[str, Any]:
+        act = normalize_key(action)
+        if act not in ALLOWED_FEEDBACK_ACTIONS:
+            raise ValueError(f"Недопустимое действие: {action}")
+        artist_c = _clean_text(artist)
+        track_c = _clean_text(track)
+        mood_c = _clean_text(mood, 60)
+        now = _utc_now()
+
+        def _write(c: sqlite3.Connection) -> dict[str, Any]:
+            prof = self._resolve_profile(c, profile)
+            pid = prof["id"]
+            a = artist_c
+            t = track_c
+            if not a or not t:
+                sess = c.execute(
+                    "SELECT current_artist, current_track FROM wave_sessions WHERE profile_id = ?",
+                    (pid,),
+                ).fetchone()
+                if sess:
+                    if not a:
+                        a = sess["current_artist"]
+                    if not t:
+                        t = sess["current_track"]
+            if not a or not t:
+                raise ValueError("Не указаны artist/track и нет активного трека в профиле")
+
+            t_key = make_track_key(a, t)
+            a_key = normalize_key(a)
+            c.execute(
+                "INSERT INTO feedback (profile_id, artist, track, track_key, action, mood, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (pid, a, t, t_key, act, mood_c, now),
+            )
+            delta = WEIGHT_DELTAS[act]
+            existing = c.execute(
+                "SELECT weight FROM artist_weights WHERE profile_id = ? AND artist_key = ?",
+                (pid, a_key),
+            ).fetchone()
+            cur_w = float(existing["weight"]) if existing else 0.0
+            new_w = max(WEIGHT_MIN, min(WEIGHT_MAX, cur_w + delta))
+            c.execute(
+                "INSERT INTO artist_weights (profile_id, artist_key, artist_name, weight, updated_at) "
+                "VALUES (?, ?, ?, ?, ?) "
+                "ON CONFLICT(profile_id, artist_key) DO UPDATE SET "
+                "artist_name=excluded.artist_name, weight=excluded.weight, updated_at=excluded.updated_at",
+                (pid, a_key, a, new_w, now),
+            )
+            return {
+                "ok": True,
+                "profile": prof["name"],
+                "action": act,
+                "artist": a,
+                "track": t,
+                "artist_weight": round(new_w, 2),
+            }
+
+        return self._run_write(_write)
+
+    # ------------------------------------------------------------------
+    # Playlists
+    # ------------------------------------------------------------------
+    def list_playlists(self, profile: Any = None) -> list[dict[str, Any]]:
+        def _read(c: sqlite3.Connection) -> list[dict[str, Any]]:
+            if profile is not None and str(profile).strip() != "":
+                prof = self._resolve_profile(c, profile)
+                rows = c.execute(
+                    "SELECT pl.id, pl.profile_id, p.name AS profile_name, pl.name, pl.description, "
+                    "pl.created_at, pl.updated_at, "
+                    "(SELECT COUNT(*) FROM playlist_items pi WHERE pi.playlist_id = pl.id) AS item_count "
+                    "FROM playlists pl JOIN profiles p ON p.id = pl.profile_id "
+                    "WHERE pl.profile_id = ? ORDER BY pl.id DESC",
+                    (prof["id"],),
+                ).fetchall()
+            else:
+                rows = c.execute(
+                    "SELECT pl.id, pl.profile_id, p.name AS profile_name, pl.name, pl.description, "
+                    "pl.created_at, pl.updated_at, "
+                    "(SELECT COUNT(*) FROM playlist_items pi WHERE pi.playlist_id = pl.id) AS item_count "
+                    "FROM playlists pl JOIN profiles p ON p.id = pl.profile_id "
+                    "ORDER BY pl.id DESC"
+                ).fetchall()
+            return [dict(r) for r in rows]
+
+        return self._run_read(_read)
+
+    def create_playlist(self, profile: Any, name: str, description: str = "") -> dict[str, Any]:
+        name_c = _clean_text(name, 120)
+        if not name_c:
+            raise ValueError("Название плейлиста обязательно")
+        desc_c = _clean_text(description, MAX_DESC_LEN)
+        now = _utc_now()
+
+        def _write(c: sqlite3.Connection) -> dict[str, Any]:
+            prof = self._resolve_profile(c, profile)
+            cur = c.execute(
+                "INSERT INTO playlists (profile_id, name, description, created_at, updated_at) VALUES (?, ?, ?, ?, ?)",
+                (prof["id"], name_c, desc_c, now, now),
+            )
+            return {
+                "id": int(cur.lastrowid),
+                "profile_id": prof["id"],
+                "profile_name": prof["name"],
+                "name": name_c,
+                "description": desc_c,
+                "item_count": 0,
+                "created_at": now,
+                "updated_at": now,
+            }
+
+        return self._run_write(_write)
+
+    def delete_playlist(self, playlist_id: int) -> bool:
+        pid = int(playlist_id)
+
+        def _write(c: sqlite3.Connection) -> bool:
+            cur = c.execute("DELETE FROM playlists WHERE id = ?", (pid,))
+            return cur.rowcount > 0
+
+        return self._run_write(_write)
+
+    def get_playlist_items(self, playlist_id: int) -> Optional[dict[str, Any]]:
+        pid = int(playlist_id)
+
+        def _read(c: sqlite3.Connection) -> Optional[dict[str, Any]]:
+            pl = c.execute(
+                "SELECT pl.id, pl.profile_id, p.name AS profile_name, pl.name, pl.description, pl.created_at, pl.updated_at "
+                "FROM playlists pl JOIN profiles p ON p.id = pl.profile_id WHERE pl.id = ?",
+                (pid,),
+            ).fetchone()
+            if not pl:
+                return None
+            items = c.execute(
+                "SELECT id, playlist_id, artist, track, uri, source, position, added_at "
+                "FROM playlist_items WHERE playlist_id = ? ORDER BY position ASC, id ASC",
+                (pid,),
+            ).fetchall()
+            out = dict(pl)
+            out["items"] = [dict(r) for r in items]
+            return out
+
+        return self._run_read(_read)
+
+    def add_playlist_item(
+        self,
+        playlist_id: int,
+        artist: str,
+        track: str,
+        uri: str = "",
+        source: str = "manual",
+    ) -> dict[str, Any]:
+        pid = int(playlist_id)
+        artist_c = _clean_text(artist)
+        track_c = _clean_text(track)
+        if not artist_c or not track_c:
+            raise ValueError("Укажите artist и track")
+        uri_c = _clean_text(uri, 512)
+        if uri_c and not is_safe_ma_uri(uri_c):
+            raise ValueError("Недопустимый URI трека")
+        source_c = _clean_text(source, 40) or "manual"
+        now = _utc_now()
+
+        def _write(c: sqlite3.Connection) -> dict[str, Any]:
+            pl = c.execute("SELECT id FROM playlists WHERE id = ?", (pid,)).fetchone()
+            if not pl:
+                raise LookupError("Плейлист не найден")
+            cnt = int(c.execute("SELECT COUNT(*) FROM playlist_items WHERE playlist_id = ?", (pid,)).fetchone()[0])
+            if cnt >= MAX_PLAYLIST_ITEMS:
+                raise ValueError("Достигнут лимит треков в плейлисте")
+            pos = int(
+                c.execute("SELECT COALESCE(MAX(position), -1) + 1 FROM playlist_items WHERE playlist_id = ?", (pid,)).fetchone()[0]
+            )
+            cur = c.execute(
+                "INSERT INTO playlist_items (playlist_id, artist, track, uri, source, position, added_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (pid, artist_c, track_c, uri_c, source_c, pos, now),
+            )
+            c.execute("UPDATE playlists SET updated_at = ? WHERE id = ?", (now, pid))
+            return {
+                "id": int(cur.lastrowid),
+                "playlist_id": pid,
+                "artist": artist_c,
+                "track": track_c,
+                "uri": uri_c,
+                "source": source_c,
+                "position": pos,
+                "added_at": now,
+            }
+
+        return self._run_write(_write)
+
+    def delete_playlist_item(self, playlist_id: int, item_id: int) -> bool:
+        def _write(c: sqlite3.Connection) -> bool:
+            cur = c.execute(
+                "DELETE FROM playlist_items WHERE id = ? AND playlist_id = ?",
+                (int(item_id), int(playlist_id)),
+            )
+            return cur.rowcount > 0
+
+        return self._run_write(_write)
+
+    # ------------------------------------------------------------------
+    # Recommendation engine ('My Wave')
+    # ------------------------------------------------------------------
+    def _load_profile_context(self, conn: sqlite3.Connection, profile_id: int) -> dict[str, Any]:
+        weights = {
+            r["artist_key"]: float(r["weight"])
+            for r in conn.execute(
+                "SELECT artist_key, weight FROM artist_weights WHERE profile_id = ?",
+                (profile_id,),
+            ).fetchall()
+        }
+        top_artists = [
+            r["artist_name"]
+            for r in conn.execute(
+                "SELECT artist_name FROM artist_weights WHERE profile_id = ? AND weight > 0 "
+                "ORDER BY weight DESC, updated_at DESC LIMIT 5",
+                (profile_id,),
+            ).fetchall()
+        ]
+        disliked = {
+            r["track_key"]
+            for r in conn.execute(
+                "SELECT DISTINCT track_key FROM feedback WHERE profile_id = ? AND action = 'dislike'",
+                (profile_id,),
+            ).fetchall()
+        }
+        recent = {
+            r["track_key"]
+            for r in conn.execute(
+                "SELECT track_key FROM feedback WHERE profile_id = ? AND action IN ('play', 'skip') "
+                "ORDER BY id DESC LIMIT ?",
+                (profile_id, RECENT_EXCLUDE_LIMIT),
+            ).fetchall()
+        }
+        local_liked = conn.execute(
+            "SELECT artist, track, track_key, mood, action FROM feedback "
+            "WHERE profile_id = ? AND action IN ('like', 'play') ORDER BY id DESC LIMIT 100",
+            (profile_id,),
+        ).fetchall()
+        pl_items = conn.execute(
+            "SELECT pi.artist, pi.track, pi.uri, pi.source FROM playlist_items pi "
+            "JOIN playlists pl ON pl.id = pi.playlist_id "
+            "WHERE pl.profile_id = ? ORDER BY pi.id DESC LIMIT 100",
+            (profile_id,),
+        ).fetchall()
+        sess = conn.execute(
+            "SELECT player_id, player_name, seed, mood, current_artist, current_track, current_uri "
+            "FROM wave_sessions WHERE profile_id = ?",
+            (profile_id,),
+        ).fetchone()
+        return {
+            "weights": weights,
+            "top_artists": top_artists,
+            "disliked": disliked,
+            "recent": recent,
+            "local_liked": [dict(r) for r in local_liked],
+            "playlist_items": [dict(r) for r in pl_items],
+            "session": dict(sess) if sess else {},
+        }
+
+    def recommend_candidates(
+        self,
+        profile: Any,
+        seed: str = "",
+        mood: str = "",
+        limit: int = 10,
+        include_recent: bool = False,
+    ) -> dict[str, Any]:
+        """Compute ranked track recommendations without mutating playback or feedback."""
+        cfg = self._get_raw_settings()
+        api_key = cfg["lastfm_api_key"]
+        lim = min(max(int(limit), 1), 30)
+
+        def _read_ctx(c: sqlite3.Connection) -> tuple[dict[str, Any], dict[str, Any]]:
+            prof = self._resolve_profile(c, profile)
+            return dict(prof), self._load_profile_context(c, prof["id"])
+
+        prof, ctx = self._run_read(_read_ctx)
+        sess = ctx["session"]
+        eff_seed = _clean_text(seed) or sess.get("seed", "")
+        eff_mood = normalize_key(_clean_text(mood, 60) or sess.get("mood", ""))
+        seed_artist, seed_track = _parse_seed(eff_seed)
+
+        candidates: dict[str, dict[str, Any]] = {}
+        lastfm_error: Optional[str] = None
+        used_lastfm = False
+
+        def _add_candidate(artist: str, track: str, base_score: float, source: str, uri: str = "", row_mood: str = "") -> None:
+            a = _clean_text(artist)
+            t = _clean_text(track)
+            if not a or not t:
+                return
+            t_key = make_track_key(a, t)
+            if t_key in ctx["disliked"]:
+                return
+            if not include_recent and t_key in ctx["recent"]:
+                return
+            if t_key in candidates:
+                if base_score > candidates[t_key]["base_score"]:
+                    candidates[t_key]["base_score"] = base_score
+                    candidates[t_key]["source"] = source
+                if uri and not candidates[t_key].get("uri"):
+                    candidates[t_key]["uri"] = uri
+                return
+            candidates[t_key] = {
+                "artist": a,
+                "track": t,
+                "track_key": t_key,
+                "base_score": base_score,
+                "source": source,
+                "uri": uri,
+                "mood": normalize_key(row_mood),
+            }
+
+        # 1) Last.fm recommendations when API key is configured.
+        if api_key:
+            if seed_artist and seed_track:
+                sim, err = self.lastfm.track_get_similar(api_key, seed_artist, seed_track, limit=20)
+                if err:
+                    lastfm_error = err
+                for it in sim:
+                    used_lastfm = True
+                    _add_candidate(it["artist"], it["track"], it["score"], it["source"])
+            elif seed_artist:
+                top_tracks, err1 = self.lastfm.artist_get_top_tracks(api_key, seed_artist, limit=8)
+                if err1:
+                    lastfm_error = err1
+                for it in top_tracks:
+                    used_lastfm = True
+                    _add_candidate(it["artist"], it["track"], it["score"], it["source"])
+                sim_artists, err2 = self.lastfm.artist_get_similar(api_key, seed_artist, limit=6)
+                if err2 and not lastfm_error:
+                    lastfm_error = err2
+                for art in sim_artists[:4]:
+                    a_tracks, _ = self.lastfm.artist_get_top_tracks(api_key, art["artist"], limit=3)
+                    for it in a_tracks:
+                        used_lastfm = True
+                        _add_candidate(it["artist"], it["track"], it["score"] * art["score"], "lastfm_similar_artist")
+            elif ctx["top_artists"]:
+                for top_art in ctx["top_artists"][:3]:
+                    sim_artists, err = self.lastfm.artist_get_similar(api_key, top_art, limit=5)
+                    if err and not lastfm_error:
+                        lastfm_error = err
+                    for art in sim_artists[:3]:
+                        a_tracks, _ = self.lastfm.artist_get_top_tracks(api_key, art["artist"], limit=3)
+                        for it in a_tracks:
+                            used_lastfm = True
+                            _add_candidate(it["artist"], it["track"], it["score"] * art["score"], "lastfm_profile_radio")
+
+        # 2) Local SQLite fallback (always added as reserve pool if Last.fm missing/empty/failed).
+        for row in ctx["local_liked"]:
+            base = 0.9 if row["action"] == "like" else 0.45
+            _add_candidate(row["artist"], row["track"], base, f"local_{row['action']}", row_mood=row.get("mood") or "")
+        for row in ctx["playlist_items"]:
+            _add_candidate(row["artist"], row["track"], 0.7, "local_playlist", uri=row.get("uri") or "")
+
+        # 3) If seed itself is a specific track and pool is empty, allow seed track.
+        if not candidates and seed_artist and seed_track:
+            _add_candidate(seed_artist, seed_track, 0.8, "seed")
+
+        # Score with artist weights + optional mood/tag boost (limited tag checks to keep latency bounded).
+        scored: list[dict[str, Any]] = []
+        tag_checks = 0
+        for cand in candidates.values():
+            a_key = normalize_key(cand["artist"])
+            w = ctx["weights"].get(a_key, 0.0)
+            score = cand["base_score"] + (w * 0.5)
+            tags: list[str] = []
+            if eff_mood:
+                if cand.get("mood") and eff_mood in cand["mood"]:
+                    score += 0.6
+                elif api_key and used_lastfm and cand["source"].startswith("lastfm") and tag_checks < 4:
+                    tags, _ = self.lastfm.track_get_top_tags(api_key, cand["artist"], cand["track"], limit=8)
+                    tag_checks += 1
+                    if any(eff_mood in tg for tg in tags):
+                        score += 0.7
+            # Small jitter prevents identical ordering on repeated calls.
+            score += self._get_rng().uniform(0.0, 0.15)
+            scored.append({
+                "artist": cand["artist"],
+                "track": cand["track"],
+                "uri": cand.get("uri") or "",
+                "source": cand["source"],
+                "score": round(score, 3),
+                "artist_weight": round(w, 2),
+                "tags": tags,
+            })
+
+        scored.sort(key=lambda x: x["score"], reverse=True)
+        return {
+            "profile": prof["name"],
+            "seed": eff_seed,
+            "mood": eff_mood,
+            "lastfm_configured": bool(api_key),
+            "lastfm_used": used_lastfm,
+            "lastfm_error": lastfm_error,
+            "items": scored[:lim],
+        }
+
+    # ------------------------------------------------------------------
+    # Playback / session orchestration
+    # ------------------------------------------------------------------
+    def _resolve_ma_player(self, ma_url: str, token: str, player_id: str = "", player_name: str = "") -> tuple[Optional[dict[str, Any]], dict[str, Any]]:
+        try:
+            players = self.ma.get_players(ma_url, token)
+        except MusicAssistantError as exc:
+            return None, {"ok": False, "status": exc.status, "error": exc.message}
+
+        if not players:
+            return None, {"ok": False, "status": "no_players", "error": "В Music Assistant не найдено доступных плееров"}
+
+        pid_q = _clean_text(player_id, 120)
+        if pid_q:
+            for p in players:
+                if p["player_id"] == pid_q:
+                    return p, {"ok": True, "status": "ok"}
+
+        name_q = normalize_key(_clean_text(player_name, 120))
+        if name_q:
+            for p in players:
+                if normalize_key(p["name"]) == name_q or normalize_key(p["player_id"]) == name_q:
+                    return p, {"ok": True, "status": "ok"}
+            for p in players:
+                if name_q in normalize_key(p["name"]):
+                    return p, {"ok": True, "status": "ok"}
+            return None, {"ok": False, "status": "player_not_found", "error": f"Плеер «{player_name}» не найден в MA"}
+
+        # Default to first available player.
+        for p in players:
+            if p.get("available"):
+                return p, {"ok": True, "status": "ok"}
+        return players[0], {"ok": True, "status": "ok"}
+
+    def start_or_next(
+        self,
+        profile: Any,
+        player_id: str = "",
+        player_name: str = "",
+        seed: str = "",
+        mood: str = "",
+        skip_current: bool = False,
+        fallback_ma_next: bool = False,
+    ) -> dict[str, Any]:
+        rec = self.recommend_candidates(profile, seed=seed, mood=mood, limit=10)
+        items = rec["items"]
+        cfg = self._get_raw_settings()
+        token = self._effective_ma_token(cfg)
+
+        def _get_sess(c: sqlite3.Connection) -> tuple[dict[str, Any], dict[str, Any]]:
+            prof = self._resolve_profile(c, profile)
+            sess = c.execute(
+                "SELECT player_id, player_name, seed, mood FROM wave_sessions WHERE profile_id = ?",
+                (prof["id"],),
+            ).fetchone()
+            return dict(prof), (dict(sess) if sess else {})
+
+        prof, prev_sess = self._run_read(_get_sess)
+        eff_player_id = _clean_text(player_id, 120) or prev_sess.get("player_id", "")
+        eff_player_name = _clean_text(player_name, 120) or prev_sess.get("player_name", "")
+
+        if not items:
+            playback: dict[str, Any] = {"ok": False, "status": "no_candidates", "error": "Нет кандидатов"}
+            if fallback_ma_next and eff_player_id:
+                try:
+                    self.ma.next_track(cfg["ma_url"], token, eff_player_id)
+                    playback = {"ok": True, "status": "ma_next_sent"}
+                except MusicAssistantError as exc:
+                    playback = {"ok": False, "status": exc.status, "error": exc.message}
+            return {
+                "ok": False,
+                "profile": prof["name"],
+                "track": None,
+                "error": (
+                    "Не удалось подобрать трек. Добавьте Last.fm API Key, задайте seed-артиста "
+                    "или добавьте треки в локальный плейлист профиля."
+                ),
+                "lastfm_configured": rec["lastfm_configured"],
+                "lastfm_error": rec["lastfm_error"],
+                "playback": playback,
+            }
+
+        # Record skip only once we know a replacement candidate exists.
+        if skip_current:
+            try:
+                self.record_feedback(prof["name"], "skip", mood=mood)
+            except ValueError:
+                pass
+
+        # Weighted pick among top-3 so wave feels alive without dropping relevance.
+        top_slice = items[: min(3, len(items))]
+        chosen = self._get_rng().choice(top_slice)
+
+        resolved_uri = chosen.get("uri") or ""
+        playback_res: dict[str, Any]
+
+        if cfg["ma_token"] and not token:
+            playback_res = {
+                "ok": False,
+                "status": "token_origin_mismatch",
+                "error": "Токен MA привязан к другому адресу; введите токен заново",
+            }
+        else:
+            player, p_err = self._resolve_ma_player(cfg["ma_url"], token, eff_player_id, eff_player_name)
+            if not player:
+                playback_res = p_err
+            else:
+                eff_player_id = player["player_id"]
+                eff_player_name = player["name"]
+                try:
+                    if not resolved_uri:
+                        found = self.ma.search_track(cfg["ma_url"], token, chosen["artist"], chosen["track"])
+                        if found:
+                            resolved_uri = found["uri"]
+                    if resolved_uri:
+                        self.ma.play_media(cfg["ma_url"], token, eff_player_id, resolved_uri)
+                        playback_res = {"ok": True, "status": "playing", "player_id": eff_player_id, "player_name": eff_player_name, "uri": resolved_uri}
+                    elif fallback_ma_next:
+                        self.ma.next_track(cfg["ma_url"], token, eff_player_id)
+                        playback_res = {"ok": True, "status": "ma_next_fallback", "player_id": eff_player_id, "player_name": eff_player_name}
+                    else:
+                        playback_res = {"ok": False, "status": "not_found_in_ma", "error": "Трек не найден в библиотеке/провайдерах MA"}
+                except MusicAssistantError as exc:
+                    playback_res = {"ok": False, "status": exc.status, "error": exc.message}
+
+        now = _utc_now()
+
+        def _save_session_and_play(c: sqlite3.Connection) -> None:
+            c.execute(
+                """
+                INSERT INTO wave_sessions
+                    (profile_id, player_id, player_name, seed, mood, current_artist, current_track, current_uri, source, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(profile_id) DO UPDATE SET
+                    player_id=excluded.player_id,
+                    player_name=excluded.player_name,
+                    seed=excluded.seed,
+                    mood=excluded.mood,
+                    current_artist=excluded.current_artist,
+                    current_track=excluded.current_track,
+                    current_uri=excluded.current_uri,
+                    source=excluded.source,
+                    updated_at=excluded.updated_at
+                """,
+                (
+                    prof["id"],
+                    eff_player_id,
+                    eff_player_name,
+                    rec["seed"],
+                    rec["mood"],
+                    chosen["artist"],
+                    chosen["track"],
+                    resolved_uri,
+                    chosen["source"],
+                    now,
+                ),
+            )
+            # Atomic play feedback + artist weight update in the same transaction.
+            t_key = make_track_key(chosen["artist"], chosen["track"])
+            a_key = normalize_key(chosen["artist"])
+            c.execute(
+                "INSERT INTO feedback (profile_id, artist, track, track_key, action, mood, created_at) "
+                "VALUES (?, ?, ?, ?, 'play', ?, ?)",
+                (prof["id"], chosen["artist"], chosen["track"], t_key, rec["mood"], now),
+            )
+            existing = c.execute(
+                "SELECT weight FROM artist_weights WHERE profile_id = ? AND artist_key = ?",
+                (prof["id"], a_key),
+            ).fetchone()
+            cur_w = float(existing["weight"]) if existing else 0.0
+            new_w = max(WEIGHT_MIN, min(WEIGHT_MAX, cur_w + WEIGHT_DELTAS["play"]))
+            c.execute(
+                "INSERT INTO artist_weights (profile_id, artist_key, artist_name, weight, updated_at) "
+                "VALUES (?, ?, ?, ?, ?) "
+                "ON CONFLICT(profile_id, artist_key) DO UPDATE SET "
+                "artist_name=excluded.artist_name, weight=excluded.weight, updated_at=excluded.updated_at",
+                (prof["id"], a_key, chosen["artist"], new_w, now),
+            )
+
+        self._run_write(_save_session_and_play)
+
+        return {
+            "ok": True,
+            "profile": prof["name"],
+            "seed": rec["seed"],
+            "mood": rec["mood"],
+            "track": {
+                "artist": chosen["artist"],
+                "track": chosen["track"],
+                "uri": resolved_uri,
+                "source": chosen["source"],
+                "score": chosen["score"],
+            },
+            "lastfm_configured": rec["lastfm_configured"],
+            "lastfm_used": rec["lastfm_used"],
+            "lastfm_error": rec["lastfm_error"],
+            "playback": playback_res,
+        }
+
+    def get_status(self, profile: Any = None, probe_ma: bool = True) -> dict[str, Any]:
+        cfg = self._get_raw_settings()
+        eff_token = self._effective_ma_token(cfg)
+        ma_status = "unknown"
+        ma_error = ""
+        players: list[dict[str, Any]] = []
+
+        if cfg["ma_token"] and not eff_token:
+            ma_status = "token_origin_mismatch"
+            ma_error = "Токен MA привязан к другому адресу; введите токен заново"
+        elif probe_ma:
+            try:
+                players = self.ma.get_players(cfg["ma_url"], eff_token)
+                ma_status = "connected"
+            except MusicAssistantError as exc:
+                ma_status = exc.status
+                ma_error = exc.message
+        else:
+            snap = self.ma.status_snapshot()
+            ma_status = snap["status"]
+            ma_error = snap["error"]
+
+        profiles = self.list_profiles()
+        selected_profile = None
+        if profile is not None and str(profile).strip() != "":
+            want = _clean_text(profile, 80).casefold()
+            for p in profiles:
+                if p["name"].casefold() == want or str(p["id"]) == want:
+                    selected_profile = p
+                    break
+
+        return {
+            "ok": True,
+            "db_ready": True,
+            "ma_url": cfg["ma_url"],
+            "ma_status": ma_status,
+            "ma_error": ma_error,
+            "has_ma_token": bool(cfg["ma_token"]),
+            "has_lastfm_api_key": bool(cfg["lastfm_api_key"]),
+            "players": players,
+            "profiles": profiles,
+            "selected_profile": selected_profile,
+        }

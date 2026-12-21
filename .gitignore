@@ -1,0 +1,16 @@
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.db
+*.db-wal
+*.db-shm
+*.bak*
+*.sqlite*
+.env
+options.json
+custom_models.json
+.pytest_cache/
+*.log
+.DS_Store
+Thumbs.db

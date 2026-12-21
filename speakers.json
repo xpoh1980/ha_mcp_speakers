@@ -1,0 +1,39 @@
+{
+  "speakers": [
+    {
+      "id": "mini3-cabinet",
+      "name": "Станция Мини 3 (Кабинет)",
+      "host": "192.168.100.235",
+      "port": 2222,
+      "user": "root"
+    },
+    {
+      "id": "midi-livingroom",
+      "name": "Станция Миди (Гостиная)",
+      "host": "192.168.100.224",
+      "port": 2222,
+      "user": "root"
+    },
+    {
+      "id": "lite2-max",
+      "name": "Лайт 2 (Спальня 1 / Max)",
+      "host": "192.168.100.200",
+      "port": 2222,
+      "user": "root"
+    },
+    {
+      "id": "lite2-attic",
+      "name": "Лайт 2 (Чердак)",
+      "host": "192.168.100.158",
+      "port": 2222,
+      "user": "root"
+    },
+    {
+      "id": "lite2-shower",
+      "name": "Лайт 2 (Душ)",
+      "host": "192.168.100.50",
+      "port": 2222,
+      "user": "root"
+    }
+  ]
+}

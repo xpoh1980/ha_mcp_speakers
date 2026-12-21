@@ -1,0 +1,21 @@
+{
+  "domain": "ha_wave",
+  "name": "Моя волна (HA Speakers)",
+  "description": "Тонкий провайдер рекомендаций и плейлистов из аддона ha_mcp_speakers (без локальной БД).",
+  "type": "music",
+  "version": "1.0.0",
+  "requirements": [],
+  "codeowners": [
+    "@local"
+  ],
+  "multi_instance": false,
+  "builtin": false,
+  "depends_on": [],
+  "supported_features": [
+    "browse",
+    "recommendations"
+  ],
+  "provides": [
+    "music"
+  ]
+}

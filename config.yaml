@@ -1,0 +1,57 @@
+name: "HA MCP for Speakers"
+version: "1.2.0"
+slug: "ha_mcp_speakers"
+description: "Безопасный MCP-прокси и веб-панель управления для Яндекс Станций (quasar-bridge)."
+arch:
+  - amd64
+  - aarch64
+  - armv7
+startup: application
+boot: auto
+init: false
+homeassistant_api: true
+ingress: true
+ingress_port: 8099
+panel_icon: "mdi:speaker-multiple"
+panel_title: "Quasar Panel"
+ports:
+  8765/tcp: 8765
+  8099/tcp: 8099
+ports_description:
+  8765/tcp: "MCP HTTP endpoint for quasar-bridge"
+  8099/tcp: "Quasar Bridge Web Control Panel"
+options:
+  ha_url: "http://192.168.100.5:8123"
+  ha_token: ""
+  secret_path: "/mcp_change_me"
+  allowed_read_domains:
+    - "sensor"
+    - "binary_sensor"
+    - "light"
+    - "switch"
+    - "cover"
+    - "climate"
+    - "media_player"
+    - "fan"
+    - "humidifier"
+    - "vacuum"
+    - "scene"
+    - "input_boolean"
+    - "person"
+    - "calendar"
+    - "todo"
+    - "weather"
+  cache_ttl_seconds: 15
+  ma_url: "http://192.168.100.5:8095"
+  ma_token: ""
+  lastfm_api_key: ""
+schema:
+  ha_url: str
+  ha_token: str?
+  secret_path: str
+  allowed_read_domains:
+    - str
+  cache_ttl_seconds: int(1,300)
+  ma_url: str?
+  ma_token: password?
+  lastfm_api_key: password?

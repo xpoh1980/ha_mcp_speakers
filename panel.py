@@ -1,0 +1,1667 @@
+import hmac
+import ipaddress
+import json
+import os
+import re
+import signal
+import subprocess
+import threading
+import time
+import urllib.parse
+from collections import defaultdict, deque
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+from wave_engine import WaveEngine
+
+SPEAKERS_FILE = "/data/speakers.json"
+DEFAULT_SPEAKERS_FILE = "/app/speakers.json"
+CUSTOM_MODELS_FILE = "/data/custom_models.json"
+MAX_BODY_BYTES = 65536
+_WAVE_SEMAPHORE = threading.BoundedSemaphore(16)
+_wave_engine_lock = threading.Lock()
+_wave_engine = None
+_rate_lock = threading.Lock()
+_rate_buckets = defaultdict(deque)
+_ALLOWED_EXTRA_HOSTS = {
+    h.strip().lower()
+    for h in os.environ.get("WAVE_ALLOWED_HOSTS", "").split(",")
+    if h.strip()
+}
+
+
+def _is_allowed_host(host_header):
+    """Defend against DNS-rebinding: allow IP literals, localhost, .local, or configured hosts."""
+    if not host_header:
+        return True
+    raw = str(host_header).strip()
+    if raw.startswith("["):
+        host = raw.split("]", 1)[0].lstrip("[")
+    else:
+        host = raw.split(":", 1)[0]
+    host_l = host.lower()
+    if host_l in _ALLOWED_EXTRA_HOSTS or host_l in ("localhost", "127.0.0.1", "::1") or host_l.endswith(".local"):
+        return True
+    try:
+        ipaddress.ip_address(host_l)
+        return True
+    except ValueError:
+        return False
+
+
+def get_wave_engine():
+    global _wave_engine
+    with _wave_engine_lock:
+        if _wave_engine is None:
+            _wave_engine = WaveEngine()
+        return _wave_engine
+
+
+def _check_rate_limit(key, max_calls, window_sec=60.0):
+    now = time.monotonic()
+    with _rate_lock:
+        if len(_rate_buckets) > 512:
+            stale = [k for k, dq in _rate_buckets.items() if not dq or now - dq[-1] > window_sec]
+            for k in stale:
+                _rate_buckets.pop(k, None)
+        q = _rate_buckets[key]
+        while q and now - q[0] > window_sec:
+            q.popleft()
+        if len(q) >= max_calls:
+            return False
+        q.append(now)
+        return True
+if not os.path.isfile(SPEAKERS_FILE) and os.path.isfile(DEFAULT_SPEAKERS_FILE):
+    import shutil
+    shutil.copy2(DEFAULT_SPEAKERS_FILE, SPEAKERS_FILE)
+SSH_OPTS = [
+    "-o", "StrictHostKeyChecking=no",
+    "-o", "UserKnownHostsFile=/dev/null",
+    "-o", "ConnectTimeout=5",
+    "-o", "BatchMode=yes",
+    "-o", "LogLevel=ERROR",
+]
+
+PROVIDERS = [
+    {"id": "openrouter", "name": "OpenRouter", "base_url": "https://openrouter.ai/api/v1", "models": [
+        "@preset/yandex-station-preset",
+        "deepseek/deepseek-v4.1-flash",
+        "google/gemini-2.5-flash",
+        "deepseek/deepseek-chat-v3.1",
+        "deepseek/deepseek-r1-0528",
+        "deepseek/deepseek-v4-pro",
+        "openai/gpt-4o-mini"
+    ]},
+    {"id": "gemini", "name": "Google AI Studio (Gemini)", "base_url": "https://generativelanguage.googleapis.com/v1beta/openai", "models": [
+        "gemini-2.5-flash",
+        "gemini-2.5-pro",
+        "gemini-2.0-flash"
+    ]},
+    {"id": "custom", "name": "Свой OpenAI-совместимый API", "base_url": "", "models": []}
+]
+
+
+def load_custom_models():
+    try:
+        with open(CUSTOM_MODELS_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+            return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def resolve_provider_id(base_url="", provider_id=None):
+    if provider_id and any(p["id"] == provider_id for p in PROVIDERS):
+        return provider_id
+    for p in PROVIDERS:
+        if p["base_url"] and base_url and base_url.startswith(p["base_url"]):
+            return p["id"]
+    return "custom"
+
+
+def get_providers():
+    custom = load_custom_models()
+    result = []
+    for p in PROVIDERS:
+        merged = list(p["models"])
+        for m in custom.get(p["id"], []):
+            if m and m not in merged:
+                merged.append(m)
+        result.append({**p, "models": merged})
+    return result
+
+
+def save_custom_model(base_url, model, provider_id=None):
+    model = (model or "").strip()
+    if not model:
+        return
+    pid = resolve_provider_id(base_url, provider_id)
+    base_models = next((p["models"] for p in PROVIDERS if p["id"] == pid), [])
+    if model in base_models:
+        return
+    custom = load_custom_models()
+    lst = custom.get(pid, [])
+    if model not in lst:
+        lst.append(model)
+        custom[pid] = lst
+        with open(CUSTOM_MODELS_FILE, "w", encoding="utf-8") as f:
+            json.dump(custom, f, ensure_ascii=False, indent=2)
+
+
+def load_speakers():
+    try:
+        with open(SPEAKERS_FILE, "r", encoding="utf-8") as f:
+            return json.load(f).get("speakers", [])
+    except Exception:
+        return []
+
+
+def save_speakers(speakers):
+    with open(SPEAKERS_FILE, "w", encoding="utf-8") as f:
+        json.dump({"speakers": speakers}, f, ensure_ascii=False, indent=2)
+
+
+def get_speaker(speaker_id):
+    for s in load_speakers():
+        if s["id"] == speaker_id:
+            return s
+    return None
+
+
+def ssh_run(speaker, cmd, stdin_data=None, timeout=15):
+    args = ["ssh", *SSH_OPTS, "-p", str(speaker.get("port", 2222)), f"{speaker.get('user', 'root')}@{speaker['host']}", cmd]
+    try:
+        res = subprocess.run(
+            args,
+            input=stdin_data,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            encoding="utf-8",
+            errors="replace",
+        )
+        return res.returncode, res.stdout, res.stderr
+    except subprocess.TimeoutExpired:
+        return 124, "", "SSH timeout"
+    except Exception as e:
+        return 1, "", str(e)
+
+
+def parse_env(text):
+    data = {}
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        data[k.strip()] = v.strip()
+    return data
+
+
+def dump_env(data):
+    lines = []
+    for k, v in data.items():
+        v_str = str(v).replace("\n", "").replace("\r", "")
+        lines.append(f"{k}={v_str}")
+    return "\n".join(lines) + "\n"
+
+
+def mask_key(key):
+    if not key:
+        return ""
+    if len(key) <= 10:
+        return "***"
+    return f"{key[:8]}...{key[-4:]}"
+
+
+def get_speaker_state(speaker):
+    cmd = (
+        "sh /data/opt/quasar-bridge/app/control.sh status 2>&1 || echo 'STATUS_STOPPED'; "
+        "echo '===CONFIG==='; cat /data/opt/quasar-bridge/config.json 2>/dev/null || echo '{}'; "
+        "echo '===ENV==='; cat /data/opt/quasar-bridge/runtime.env 2>/dev/null || echo ''; "
+        "echo '===VER==='; cat /system/vendor/quasar/version_full 2>/dev/null || echo ''"
+    )
+    rc, out, err = ssh_run(speaker, cmd, timeout=10)
+    if rc != 0 and "STATUS_STOPPED" not in out:
+        return {"online": False, "error": err or out or "SSH недоступен"}
+
+    parts = out.split("===CONFIG===")
+    status_line = parts[0].strip()
+    rest = parts[1] if len(parts) > 1 else "{}"
+    cfg_parts = rest.split("===ENV===")
+    cfg_raw = cfg_parts[0].strip()
+    rest2 = cfg_parts[1] if len(cfg_parts) > 1 else ""
+    env_parts = rest2.split("===VER===")
+    env_raw = env_parts[0].strip()
+    ver = env_parts[1].strip() if len(env_parts) > 1 else ""
+
+    try:
+        cfg = json.loads(cfg_raw)
+    except Exception:
+        cfg = {}
+    env = parse_env(env_raw)
+    healthy = "Bridge healthy" in status_line
+
+    # Extract explicit trigger phrases
+    triggers = list(cfg.get("llm_strip_prefixes", []))
+    diag = cfg.get("diagnostics", {})
+
+    # Extract room hint if present
+    prompt = cfg.get("llm_system_prompt", "")
+    room_match = re.search(r"Ты находишься в комнате «([^»]+)»", prompt)
+    room_name = room_match.group(1) if room_match else ""
+
+    return {
+        "online": True,
+        "healthy": healthy,
+        "status_text": status_line.splitlines()[-1] if status_line else "",
+        "firmware": ver,
+        "mode": cfg.get("mode", "hybrid"),
+        "base_url": env.get("QUASAR_LLM_BASE_URL") or cfg.get("llm_base_url", ""),
+        "model": env.get("QUASAR_LLM_MODEL") or cfg.get("llm_model", ""),
+        "api": env.get("QUASAR_LLM_API") or cfg.get("llm_api", "chat_completions"),
+        "api_key_masked": mask_key(env.get("QUASAR_LLM_API_KEY", "")),
+        "has_api_key": bool(env.get("QUASAR_LLM_API_KEY")),
+        "system_prompt": prompt,
+        "room_name": room_name,
+        "max_output_tokens": cfg.get("llm_max_output_tokens", 1024),
+        "listen_after_reply": cfg.get("listen_after_reply", True),
+        "diagnostics_network": bool(diag.get("network_access", False)),
+        "diagnostics_port": diag.get("port", 2704),
+        "triggers": triggers,
+    }
+
+
+def save_speaker_config(speaker, payload):
+    # Read existing config.json and runtime.env first so we preserve unknown fields
+    cmd = (
+        "cat /data/opt/quasar-bridge/config.json 2>/dev/null || echo '{}'; "
+        "echo '===ENV==='; cat /data/opt/quasar-bridge/runtime.env 2>/dev/null || echo ''"
+    )
+    rc, out, err = ssh_run(speaker, cmd, timeout=10)
+    if rc != 0:
+        return False, f"Ошибка чтения конфига: {err or out}"
+
+    cfg_raw, env_raw = (out.split("===ENV===", 1) + [""])[:2]
+    try:
+        cfg = json.loads(cfg_raw.strip())
+    except Exception:
+        return False, "Повреждённый config.json на колонке"
+    env = parse_env(env_raw)
+
+    mode = payload.get("mode", cfg.get("mode", "hybrid"))
+    base_url = (payload.get("base_url") or "").strip()
+    model = (payload.get("model") or "").strip()
+    api = (payload.get("api") or "chat_completions").strip()
+    api_key = (payload.get("api_key") or "").strip()
+    system_prompt = payload.get("system_prompt", "")
+    if "room_name" in payload:
+        room_name = (payload.get("room_name") or "").strip()
+        # Strip any existing room hint sentence before re-adding
+        system_prompt = re.sub(
+            r"Ты находишься в комнате «[^»]+»\.\s*(?:Если пользователь не назвал комнату[^.]*\.\s*)?",
+            "",
+            system_prompt,
+        ).lstrip()
+        if room_name:
+            hint = (
+                f"Ты находишься в комнате «{room_name}». "
+                f"Если пользователь не назвал комнату (например, «включи свет», «выключи свет» или «какая температура»), "
+                f"по умолчанию подразумевается комната «{room_name}». "
+            )
+            system_prompt = hint + system_prompt
+    max_tokens = int(payload.get("max_output_tokens") or 1024)
+    listen_after = bool(payload.get("listen_after_reply", True))
+    diag_net = bool(payload.get("diagnostics_network", False))
+    triggers = [t.strip().lower() for t in payload.get("triggers", []) if t.strip()]
+
+    cfg["mode"] = mode
+    if base_url:
+        cfg["llm_base_url"] = base_url
+        env["QUASAR_LLM_BASE_URL"] = base_url
+    if model:
+        cfg["llm_model"] = model
+        env["QUASAR_LLM_MODEL"] = model
+    cfg["llm_api"] = api
+    env["QUASAR_LLM_API"] = api
+    env["QUASAR_MODE"] = mode
+    if api_key:
+        env["QUASAR_LLM_API_KEY"] = api_key
+
+    cfg["llm_system_prompt"] = system_prompt
+    cfg["llm_max_output_tokens"] = max_tokens
+    cfg["listen_after_reply"] = listen_after
+    cfg.setdefault("diagnostics", {})["network_access"] = diag_net
+
+    if triggers:
+        cfg["llm_strip_prefixes"] = triggers
+        # Update explicit_llm_triggers rule while keeping other rules intact
+        rules = cfg.get("routing", {}).get("rules", [])
+        updated = False
+        for r in rules:
+            if r.get("name") in ("explicit_llm_triggers", "complex_queries"):
+                r.setdefault("match", {})["contains_any"] = triggers
+                updated = True
+                break
+        if not updated:
+            rules.append({
+                "name": "explicit_llm_triggers",
+                "route": "llm",
+                "match": {"contains_any": triggers}
+            })
+        cfg.setdefault("routing", {})["rules"] = rules
+
+    new_cfg_json = json.dumps(cfg, ensure_ascii=False, indent=2) + "\n"
+    new_env = dump_env(env)
+
+    # Write backup + files, validate config, restart bridge
+    rc, _, err = ssh_run(
+        speaker,
+        "cp -f /data/opt/quasar-bridge/config.json /data/opt/quasar-bridge/config.json.bak && "
+        "cat > /data/opt/quasar-bridge/config.json && chmod 0600 /data/opt/quasar-bridge/config.json",
+        stdin_data=new_cfg_json,
+    )
+    if rc != 0:
+        return False, f"Ошибка записи config.json: {err}"
+
+    rc, _, err = ssh_run(
+        speaker,
+        "cat > /data/opt/quasar-bridge/runtime.env && chmod 0600 /data/opt/quasar-bridge/runtime.env",
+        stdin_data=new_env,
+    )
+    if rc != 0:
+        return False, f"Ошибка записи runtime.env: {err}"
+
+    rc, out, err = ssh_run(
+        speaker,
+        "sh /data/opt/quasar-bridge/app/control.sh restart 2>&1 || "
+        "(mv -f /data/opt/quasar-bridge/config.json.bak /data/opt/quasar-bridge/config.json; exit 1)",
+        timeout=30,
+    )
+    if rc != 0:
+        return False, f"Конфиг не прошёл проверку (откатили назад): {out} {err}"
+    save_custom_model(base_url, model, payload.get("provider_id"))
+    return True, out.strip() or "Сохранено и перезапущено"
+
+
+HTML_PAGE = """<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Quasar Bridge Panel</title>
+<style>
+  :root {
+    --bg: #0f1117; --card: #171a23; --border: #262b38; --text: #e8ecf4;
+    --muted: #8b95a7; --accent: #7c5cff; --accent2: #5b8cff;
+    --ok: #2ecc71; --err: #ff5d6c; --warn: #f5b942; --input: #0c0e14;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; font-family: Inter, system-ui, -apple-system, sans-serif;
+    background: var(--bg); color: var(--text); line-height: 1.45;
+  }
+  .wrap { max-width: 1080px; margin: 0 auto; padding: 24px 16px 60px; }
+  header {
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+    gap: 12px; margin-bottom: 20px; padding-bottom: 16px; border-bottom: 1px solid var(--border);
+  }
+  h1 { margin: 0; font-size: 20px; display: flex; align-items: center; gap: 10px; }
+  .badge {
+    font-size: 12px; padding: 3px 9px; border-radius: 999px; font-weight: 600;
+    background: rgba(124,92,255,.18); color: #b7a4ff; border: 1px solid rgba(124,92,255,.35);
+  }
+  .grid { display: grid; grid-template-columns: 270px 1fr; gap: 16px; }
+  @media (max-width: 820px) { .grid { grid-template-columns: 1fr; } }
+  .card {
+    background: var(--card); border: 1px solid var(--border);
+    border-radius: 14px; padding: 16px;
+  }
+  .speaker-item {
+    padding: 12px; border-radius: 10px; border: 1px solid var(--border);
+    margin-bottom: 8px; cursor: pointer; transition: .15s; background: #131620;
+  }
+  .speaker-item:hover { border-color: #3d455c; }
+  .speaker-item.active { border-color: var(--accent); background: rgba(124,92,255,.1); }
+  .speaker-name { font-weight: 600; font-size: 14px; display: flex; justify-content: space-between; align-items: center; gap: 6px; }
+  .speaker-meta { color: var(--muted); font-size: 12px; margin-top: 4px; font-family: ui-monospace, monospace; }
+  .dot { width: 9px; height: 9px; border-radius: 50%; display: inline-block; flex-shrink: 0; }
+  .dot.ok { background: var(--ok); box-shadow: 0 0 8px rgba(46,204,113,.6); }
+  .dot.err { background: var(--err); }
+  .dot.wait { background: var(--warn); }
+  label { display: block; font-size: 12px; color: var(--muted); margin: 12px 0 5px; font-weight: 500; }
+  input, select, textarea {
+    width: 100%; background: var(--input); color: var(--text);
+    border: 1px solid var(--border); border-radius: 9px; padding: 9px 11px;
+    font-size: 14px; font-family: inherit; outline: none;
+  }
+  input:focus, select:focus, textarea:focus { border-color: var(--accent); }
+  textarea { min-height: 92px; resize: vertical; }
+  .row { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+  @media (max-width: 600px) { .row { grid-template-columns: 1fr; } }
+  .btn-row { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 16px; }
+  button, a.btn {
+    border: 1px solid var(--border); background: #202534; color: var(--text);
+    padding: 9px 14px; border-radius: 9px; font-size: 13px; font-weight: 600;
+    cursor: pointer; text-decoration: none; display: inline-flex; align-items: center; gap: 6px;
+  }
+  button:hover, a.btn:hover { background: #2a3145; }
+  button.primary {
+    background: linear-gradient(135deg, var(--accent), var(--accent2));
+    border: none; color: #fff;
+  }
+  button.primary:hover { filter: brightness(1.08); }
+  button.danger { border-color: rgba(255,93,108,.4); color: #ff8c97; }
+  .chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+  .chip {
+    background: #1d2230; border: 1px solid var(--border); border-radius: 999px;
+    padding: 4px 10px; font-size: 12px; display: inline-flex; align-items: center; gap: 6px;
+  }
+  .chip span.x { cursor: pointer; color: var(--muted); font-weight: bold; }
+  .chip span.x:hover { color: var(--err); }
+  .toggle-line { display: flex; align-items: center; gap: 8px; margin-top: 12px; font-size: 13px; }
+  .toggle-line input { width: auto; }
+  .toast {
+    margin-top: 12px; padding: 10px 12px; border-radius: 9px; font-size: 13px; display: none;
+    white-space: pre-wrap; word-break: break-word;
+  }
+  .toast.ok { display: block; background: rgba(46,204,113,.12); border: 1px solid rgba(46,204,113,.35); color: #8ff0b6; }
+  .toast.err { display: block; background: rgba(255,93,108,.12); border: 1px solid rgba(255,93,108,.35); color: #ffa3ac; }
+  pre.logs {
+    background: var(--input); border: 1px solid var(--border); border-radius: 9px;
+    padding: 10px; font-size: 12px; max-height: 260px; overflow: auto;
+    color: #c7d1e3; margin: 12px 0 0; white-space: pre-wrap;
+  }
+  .section-title { font-size: 13px; font-weight: 600; color: var(--muted); text-transform: uppercase; letter-spacing: .04em; margin: 0 0 10px; }
+  .add-box { margin-top: 14px; padding-top: 14px; border-top: 1px solid var(--border); }
+  .hint { font-size: 12px; color: var(--muted); margin-top: 4px; }
+  .status-bar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 12px; font-size: 13px; }
+  .tabs { display: flex; gap: 8px; margin-bottom: 16px; }
+  .tab-btn { background: #151822; border: 1px solid var(--border); color: var(--muted); padding: 9px 16px; border-radius: 10px; font-weight: 600; cursor: pointer; }
+  .tab-btn.active { background: rgba(124,92,255,.16); border-color: var(--accent); color: #fff; }
+  .wave-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+  @media (max-width: 820px) { .wave-grid { grid-template-columns: 1fr; } }
+  .profile-row { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 12px; }
+  .profile-btn { background: #131620; border: 1px solid var(--border); color: var(--text); padding: 7px 14px; border-radius: 999px; font-size: 13px; font-weight: 600; cursor: pointer; }
+  .profile-btn.active { background: linear-gradient(135deg, var(--accent), var(--accent2)); border-color: transparent; color: #fff; }
+  .now-playing { background: #12151f; border: 1px solid var(--border); border-radius: 10px; padding: 12px; margin: 12px 0; }
+  .pl-item { display: flex; justify-content: space-between; align-items: center; gap: 8px; padding: 8px 10px; border: 1px solid var(--border); border-radius: 9px; margin-top: 6px; background: #131620; }
+  .pl-item.active { border-color: var(--accent); background: rgba(124,92,255,.1); }
+  .pl-meta { font-size: 12px; color: var(--muted); }
+  .status-pill { font-size: 12px; padding: 3px 9px; border-radius: 999px; border: 1px solid var(--border); background: #131620; }
+  .status-pill.ok { border-color: rgba(46,204,113,.45); color: #8ff0b6; }
+  .status-pill.warn { border-color: rgba(245,185,66,.45); color: #ffd479; }
+  .status-pill.err { border-color: rgba(255,93,108,.45); color: #ffa3ac; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <h1>Quasar Bridge <span class="badge">Control Panel</span></h1>
+    <div style="display:flex;gap:8px;align-items:center">
+      <button onclick="refreshCurrentTab()">↻ Обновить</button>
+    </div>
+  </header>
+
+  <div class="tabs">
+    <button class="tab-btn active" id="tabBtnSpeakers" onclick="switchTab('speakers')">Колонки</button>
+    <button class="tab-btn" id="tabBtnWave" onclick="switchTab('wave')">Моя волна</button>
+  </div>
+
+  <div id="tabSpeakers" class="grid">
+    <div class="card">
+      <div class="section-title">Колонки</div>
+      <div id="speakerList"></div>
+
+      <div class="add-box">
+        <div class="section-title">Добавить колонку</div>
+        <input id="addName" placeholder="Название (напр. Миди Гостиная)" style="margin-bottom:6px">
+        <div class="row" style="gap:6px">
+          <input id="addHost" placeholder="IP (192.168.100.224)">
+          <input id="addPort" type="number" value="2222" placeholder="Порт">
+        </div>
+        <div class="btn-row" style="margin-top:8px">
+          <button onclick="addSpeaker()" style="width:100%;justify-content:center">+ Добавить</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="card" id="mainPanel">
+      <div id="emptyState" style="color:var(--muted);padding:30px 0;text-align:center">Выберите колонку слева</div>
+      <div id="editor" style="display:none">
+        <div class="status-bar">
+          <span class="dot wait" id="stDot"></span>
+          <strong id="stName">—</strong>
+          <span class="badge" id="stStatus">загрузка...</span>
+          <span class="hint" id="stFw" style="margin:0"></span>
+        </div>
+
+        <div class="row">
+          <div>
+            <label>Режим работы</label>
+            <select id="fMode">
+              <option value="hybrid">hybrid (Алиса + ИИ)</option>
+              <option value="observe">observe (только наблюдение / Алиса)</option>
+            </select>
+          </div>
+          <div>
+            <label>Провайдер (быстрый выбор)</label>
+            <select id="fProvider" onchange="applyProviderPreset()"></select>
+          </div>
+        </div>
+
+        <div class="row">
+          <div>
+            <label>Base URL (OpenAI-совместимый)</label>
+            <input id="fBaseUrl" placeholder="https://openrouter.ai/api/v1">
+          </div>
+          <div>
+            <label>Модель</label>
+            <input id="fModel" list="modelSuggestions" placeholder="deepseek/deepseek-v4.1-flash">
+            <datalist id="modelSuggestions"></datalist>
+          </div>
+        </div>
+
+        <div class="row">
+          <div>
+            <label>API-ключ <span id="keyStatus" class="hint"></span></label>
+            <input id="fApiKey" type="password" placeholder="Оставьте пустым, чтобы не менять">
+          </div>
+          <div>
+            <label>Лимит токенов ответа</label>
+            <input id="fMaxTokens" type="number" min="64" max="8192" value="1024">
+          </div>
+        </div>
+
+        <label>Комната колонки (по умолчанию для «включи свет», «какая температура»)</label>
+        <input id="fRoom" placeholder="Например: Кабинет, Гостиная, Спальня 1, Душ">
+
+        <label>Системный промпт (характер и префикс ответа)</label>
+        <textarea id="fPrompt" placeholder="Ты голосовой ассистент..."></textarea>
+        <div class="btn-row" style="margin-top:6px">
+          <button onclick="setPrefix('На связи Дипсик.')">Префикс «На связи Дипсик.»</button>
+          <button onclick="setPrefix('На связи Джемини.')">Префикс «На связи Джемини.»</button>
+          <button onclick="setPrefix('')">Без префикса</button>
+        </div>
+
+        <label>Фразы активации ИИ</label>
+        <div style="display:flex;gap:8px">
+          <input id="newTrigger" placeholder="Например: спроси джемини" onkeydown="if(event.key==='Enter'){addTrigger();event.preventDefault();}">
+          <button onclick="addTrigger()">Добавить</button>
+        </div>
+        <div class="chips" id="triggerChips"></div>
+
+        <div class="toggle-line">
+          <input type="checkbox" id="fListenAfter">
+          <label for="fListenAfter" style="margin:0;color:var(--text)">Слушать продолжение диалога после ответа ИИ</label>
+        </div>
+        <div class="toggle-line">
+          <input type="checkbox" id="fDiagNet">
+          <label for="fDiagNet" style="margin:0;color:var(--text)">Открыть страницу диагностики (:2704) в локальной сети</label>
+        </div>
+
+        <div class="btn-row">
+          <button class="primary" onclick="saveConfig()">💾 Сохранить и перезапустить</button>
+          <button onclick="doAction('check-backends')">🧪 Проверить LLM</button>
+          <button onclick="doAction('restart')">↻ Перезапустить мост</button>
+          <button onclick="loadLogs()">📄 Логи</button>
+          <a class="btn" id="diagLink" href="#" target="_blank" style="display:none">🩺 Диагностика :2704</a>
+          <button class="danger" onclick="if(confirm('Удалить колонку из панели? (на самой колонке ничего не изменится)')) removeSpeaker()">Удалить из списка</button>
+        </div>
+
+        <div id="toast" class="toast"></div>
+        <pre id="logsBox" class="logs" style="display:none"></pre>
+      </div>
+    </div>
+  </div>
+
+  <div id="tabWave" style="display:none">
+    <div class="card" style="margin-bottom:16px">
+      <div class="status-bar" style="justify-content:space-between">
+        <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center">
+          <strong style="font-size:15px">Моя волна</strong>
+          <span class="status-pill" id="wMaPill">MA: проверка...</span>
+          <span class="status-pill" id="wLfmPill">Last.fm: проверка...</span>
+        </div>
+        <span class="hint" id="wStatsLine" style="margin:0"></span>
+      </div>
+
+      <label>Профиль семьи</label>
+      <div class="profile-row" id="wProfileRow"></div>
+
+      <div class="row">
+        <div>
+          <label>Колонка / плеер Music Assistant</label>
+          <select id="wPlayer"></select>
+        </div>
+        <div>
+          <label>Настроение / тег (необязательно)</label>
+          <input id="wMood" placeholder="например: chill, rock, focus, energetic">
+        </div>
+      </div>
+
+      <label>Seed-артист или «Артист - Трек» (необязательно)</label>
+      <input id="wSeed" placeholder="например: Radiohead или Kino - Gruppa Krovi">
+
+      <div class="now-playing">
+        <div class="hint" style="margin:0">Текущий трек</div>
+        <div id="wCurrentTrack" style="font-size:15px;font-weight:600;margin-top:4px">—</div>
+        <div id="wCurrentMeta" class="pl-meta" style="margin-top:2px"></div>
+      </div>
+
+      <div class="btn-row">
+        <button class="primary" onclick="waveStart()">▶ Запустить волну</button>
+        <button onclick="waveNext()">⏭ Следующий</button>
+        <button onclick="waveFeedback('like')">👍 Лайк</button>
+        <button class="danger" onclick="waveFeedback('dislike')">👎 Дизлайк</button>
+        <button onclick="waveAddCurrentToPlaylist()">+ В выбранный плейлист</button>
+      </div>
+      <div id="wToast" class="toast"></div>
+    </div>
+
+    <div class="wave-grid">
+      <div class="card">
+        <div class="section-title">Локальные плейлисты</div>
+        <div style="display:flex;gap:8px;margin-bottom:8px">
+          <input id="wNewPlName" placeholder="Новый плейлист">
+          <button onclick="waveCreatePlaylist()">Создать</button>
+        </div>
+        <div id="wPlaylistList"></div>
+        <div id="wPlaylistItemsBox" style="margin-top:14px;display:none">
+          <div class="section-title" id="wPlaylistItemsTitle">Треки</div>
+          <div id="wPlaylistItems"></div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="section-title">Настройки волны</div>
+        <label>MA URL</label>
+        <input id="wCfgMaUrl" placeholder="http://192.168.100.5:8095">
+        <label>MA Token <span id="wCfgMaTokenStatus" class="hint"></span></label>
+        <input id="wCfgMaToken" type="password" placeholder="Оставьте пустым, чтобы не менять">
+        <div class="hint">При смене адреса/порта MA старый токен сбрасывается автоматически.</div>
+        <label>Last.fm API Key <span id="wCfgLfmStatus" class="hint"></span></label>
+        <input id="wCfgLfmKey" type="password" placeholder="Оставьте пустым, чтобы не менять">
+        <div class="btn-row">
+          <button class="primary" onclick="waveSaveSettings()">💾 Сохранить настройки</button>
+          <button onclick="waveClearToken()">Очистить MA Token</button>
+          <button onclick="waveClearLfm()">Очистить Last.fm Key</button>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script>
+let speakers = [];
+let providers = [];
+let currentId = null;
+let triggers = [];
+
+function toast(msg, ok=true) {
+  const el = document.getElementById('toast');
+  el.textContent = msg;
+  el.className = 'toast ' + (ok ? 'ok' : 'err');
+}
+
+function clearToast() {
+  const el = document.getElementById('toast');
+  el.className = 'toast';
+  el.textContent = '';
+}
+
+async function api(url, opts={}) {
+  const res = await fetch(url.startsWith('/') ? '.' + url : url, opts);
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || ('HTTP ' + res.status));
+  return data;
+}
+
+async function refreshAll() {
+  const data = await api('/api/speakers');
+  speakers = data.speakers || [];
+  providers = data.providers || [];
+  fillProviders();
+  renderList();
+  if (!currentId && speakers.length) currentId = speakers[0].id;
+  if (currentId) selectSpeaker(currentId);
+}
+
+function fillProviders() {
+  const sel = document.getElementById('fProvider');
+  sel.innerHTML = providers.map(p => `<option value="${p.id}">${p.name}</option>`).join('');
+}
+
+function applyProviderPreset() {
+  const id = document.getElementById('fProvider').value;
+  const p = providers.find(x => x.id === id);
+  if (!p) return;
+  if (p.base_url) document.getElementById('fBaseUrl').value = p.base_url;
+  const dl = document.getElementById('modelSuggestions');
+  dl.innerHTML = (p.models || []).map(m => `<option value="${m}">`).join('');
+  if (p.models && p.models.length && !document.getElementById('fModel').value) {
+    document.getElementById('fModel').value = p.models[0];
+  }
+}
+
+function renderList() {
+  const box = document.getElementById('speakerList');
+  if (!speakers.length) { box.innerHTML = '<div class="hint">Нет колонок</div>'; return; }
+  box.innerHTML = speakers.map(s => `
+    <div class="speaker-item ${s.id === currentId ? 'active' : ''}" onclick="selectSpeaker('${s.id}')">
+      <div class="speaker-name">
+        <span>${s.name}</span>
+        <span class="dot ${s.id === currentId ? 'wait' : 'wait'}" id="dot-${s.id}"></span>
+      </div>
+      <div class="speaker-meta">${s.host}:${s.port}</div>
+    </div>
+  `).join('');
+}
+
+function renderTriggers() {
+  const box = document.getElementById('triggerChips');
+  box.innerHTML = triggers.map((t, i) => `
+    <div class="chip">${t}<span class="x" onclick="triggers.splice(${i},1);renderTriggers()">×</span></div>
+  `).join('');
+}
+
+function addTrigger() {
+  const inp = document.getElementById('newTrigger');
+  const val = inp.value.trim().toLowerCase();
+  if (val && !triggers.includes(val)) {
+    triggers.push(val);
+    renderTriggers();
+  }
+  inp.value = '';
+}
+
+function setPrefix(prefix) {
+  let p = document.getElementById('fPrompt').value;
+  p = p.replace(/Всегда начинай каждый свой ответ ровно с фразы: «[^»]+» и затем /g, '');
+  p = p.replace(/^Ты голосовой ассистент на умной колонке\\.\\s*/i, '');
+  if (prefix) {
+    p = `Ты голосовой ассистент на умной колонке. Всегда начинай каждый свой ответ ровно с фразы: «${prefix}» и затем ` + (p ? p.charAt(0).toLowerCase() + p.slice(1) : 'отвечай по-русски, кратко (обычно 1–3 предложения), простым разговорным текстом без markdown, звёздочек, списков и ссылок.');
+  } else {
+    p = `Ты голосовой ассистент на умной колонке. ` + (p || 'Отвечай по-русски, кратко (обычно 1–3 предложения), простым разговорным текстом без markdown, звёздочек, списков и ссылок.');
+  }
+  document.getElementById('fPrompt').value = p;
+}
+
+async function selectSpeaker(id) {
+  currentId = id;
+  clearToast();
+  document.getElementById('logsBox').style.display = 'none';
+  renderList();
+  const s = speakers.find(x => x.id === id);
+  if (!s) return;
+  document.getElementById('emptyState').style.display = 'none';
+  document.getElementById('editor').style.display = 'block';
+  document.getElementById('stName').textContent = s.name;
+  document.getElementById('stStatus').textContent = 'загрузка...';
+  document.getElementById('stDot').className = 'dot wait';
+  document.getElementById('stFw').textContent = '';
+
+  try {
+    const st = await api('/api/speakers/' + encodeURIComponent(id) + '/state');
+    if (!st.online) {
+      document.getElementById('stDot').className = 'dot err';
+      document.getElementById('dot-' + id).className = 'dot err';
+      document.getElementById('stStatus').textContent = 'офлайн';
+      toast(st.error || 'SSH недоступен', false);
+      return;
+    }
+    document.getElementById('stDot').className = 'dot ' + (st.healthy ? 'ok' : 'err');
+    document.getElementById('dot-' + id).className = 'dot ' + (st.healthy ? 'ok' : 'err');
+    document.getElementById('stStatus').textContent = st.healthy ? 'работает' : 'остановлен';
+    document.getElementById('stFw').textContent = st.firmware ? ('прошивка ' + st.firmware) : '';
+    document.getElementById('fMode').value = st.mode || 'hybrid';
+    document.getElementById('fBaseUrl').value = st.base_url || '';
+    document.getElementById('fModel').value = st.model || '';
+    document.getElementById('fApiKey').value = '';
+    document.getElementById('keyStatus').textContent = st.has_api_key ? `(сейчас: ${st.api_key_masked})` : '(не задан)';
+    document.getElementById('fMaxTokens').value = st.max_output_tokens || 1024;
+    document.getElementById('fRoom').value = st.room_name || '';
+    document.getElementById('fPrompt').value = st.system_prompt || '';
+    document.getElementById('fListenAfter').checked = !!st.listen_after_reply;
+    document.getElementById('fDiagNet').checked = !!st.diagnostics_network;
+    triggers = st.triggers || [];
+    renderTriggers();
+
+    const p = providers.find(x => x.base_url && st.base_url && st.base_url.startsWith(x.base_url));
+    document.getElementById('fProvider').value = p ? p.id : 'custom';
+    const dl = document.getElementById('modelSuggestions');
+    dl.innerHTML = ((p && p.models) || []).map(m => `<option value="${m}">`).join('');
+
+    const diagLink = document.getElementById('diagLink');
+    if (st.diagnostics_network) {
+      diagLink.href = `http://${s.host}:${st.diagnostics_port || 2704}/diagnostics/`;
+      diagLink.style.display = 'inline-flex';
+    } else {
+      diagLink.style.display = 'none';
+    }
+  } catch (e) {
+    toast(e.message, false);
+  }
+}
+
+async function saveConfig() {
+  if (!currentId) return;
+  toast('Сохраняю и перезапускаю мост...', true);
+  try {
+    const payload = {
+      provider_id: document.getElementById('fProvider').value,
+      mode: document.getElementById('fMode').value,
+      base_url: document.getElementById('fBaseUrl').value,
+      model: document.getElementById('fModel').value,
+      api_key: document.getElementById('fApiKey').value,
+      max_output_tokens: parseInt(document.getElementById('fMaxTokens').value || '1024', 10),
+      room_name: document.getElementById('fRoom').value,
+      system_prompt: document.getElementById('fPrompt').value,
+      listen_after_reply: document.getElementById('fListenAfter').checked,
+      diagnostics_network: document.getElementById('fDiagNet').checked,
+      triggers: triggers
+    };
+    const res = await api('/api/speakers/' + encodeURIComponent(currentId) + '/config', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify(payload)
+    });
+    toast(res.message || 'Сохранено!', true);
+    try {
+      const data = await api('/api/speakers');
+      providers = data.providers || providers;
+    } catch (_) {}
+    selectSpeaker(currentId);
+  } catch (e) {
+    toast(e.message, false);
+  }
+}
+
+async function doAction(action) {
+  if (!currentId) return;
+  toast('Выполняю ' + action + '...', true);
+  try {
+    const res = await api('/api/speakers/' + encodeURIComponent(currentId) + '/action', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({action})
+    });
+    toast(res.output || 'Готово', res.ok !== false);
+    if (action === 'restart') selectSpeaker(currentId);
+  } catch (e) {
+    toast(e.message, false);
+  }
+}
+
+async function loadLogs() {
+  if (!currentId) return;
+  const box = document.getElementById('logsBox');
+  box.style.display = 'block';
+  box.textContent = 'Загрузка логов...';
+  try {
+    const res = await api('/api/speakers/' + encodeURIComponent(currentId) + '/logs');
+    box.textContent = res.logs || '(пусто)';
+    box.scrollTop = box.scrollHeight;
+  } catch (e) {
+    box.textContent = 'Ошибка: ' + e.message;
+  }
+}
+
+async function addSpeaker() {
+  const name = document.getElementById('addName').value.trim();
+  const host = document.getElementById('addHost').value.trim();
+  const port = parseInt(document.getElementById('addPort').value || '2222', 10);
+  if (!name || !host) { toast('Укажите название и IP колонки', false); return; }
+  try {
+    const res = await api('/api/speakers', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({name, host, port})
+    });
+    document.getElementById('addName').value = '';
+    document.getElementById('addHost').value = '';
+    currentId = res.id;
+    refreshAll();
+  } catch (e) {
+    toast(e.message, false);
+  }
+}
+
+async function removeSpeaker() {
+  if (!currentId) return;
+  await api('/api/speakers/' + encodeURIComponent(currentId), {method: 'DELETE'});
+  currentId = null;
+  document.getElementById('editor').style.display = 'none';
+  document.getElementById('emptyState').style.display = 'block';
+  refreshAll();
+}
+
+refreshAll();
+
+let activeTab = 'speakers';
+let waveState = { profiles: [], players: [], playlists: [], selectedProfile: 'Дом', selectedPlaylistId: null };
+
+function switchTab(tab) {
+  activeTab = tab;
+  document.getElementById('tabSpeakers').style.display = tab === 'speakers' ? 'grid' : 'none';
+  document.getElementById('tabWave').style.display = tab === 'wave' ? 'block' : 'none';
+  document.getElementById('tabBtnSpeakers').className = 'tab-btn' + (tab === 'speakers' ? ' active' : '');
+  document.getElementById('tabBtnWave').className = 'tab-btn' + (tab === 'wave' ? ' active' : '');
+  if (tab === 'wave') waveRefresh();
+}
+
+function refreshCurrentTab() {
+  if (activeTab === 'wave') waveRefresh();
+  else refreshAll();
+}
+
+function wToast(msg, ok=true) {
+  const el = document.getElementById('wToast');
+  el.textContent = msg;
+  el.className = 'toast ' + (ok ? 'ok' : 'err');
+}
+
+function clearChildren(el) {
+  while (el.firstChild) el.removeChild(el.firstChild);
+}
+
+function renderWaveProfiles() {
+  const box = document.getElementById('wProfileRow');
+  clearChildren(box);
+  const profiles = waveState.profiles || [];
+  if (!profiles.some(p => p.name === waveState.selectedProfile) && profiles.length) {
+    waveState.selectedProfile = profiles[0].name;
+  }
+  profiles.forEach(p => {
+    const btn = document.createElement('button');
+    btn.className = 'profile-btn' + (p.name === waveState.selectedProfile ? ' active' : '');
+    btn.textContent = p.name;
+    btn.addEventListener('click', () => {
+      waveState.selectedProfile = p.name;
+      waveState.selectedPlaylistId = null;
+      renderWaveProfiles();
+      renderWaveSelectedProfile();
+      waveLoadPlaylists();
+    });
+    box.appendChild(btn);
+  });
+}
+
+function renderWaveSelectedProfile() {
+  const p = (waveState.profiles || []).find(x => x.name === waveState.selectedProfile);
+  const stLine = document.getElementById('wStatsLine');
+  const curTrack = document.getElementById('wCurrentTrack');
+  const curMeta = document.getElementById('wCurrentMeta');
+  if (!p) {
+    stLine.textContent = '';
+    curTrack.textContent = '—';
+    curMeta.textContent = '';
+    return;
+  }
+  const s = p.stats || {};
+  stLine.textContent = `Лайков: ${s.likes || 0} · Дизлайков: ${s.dislikes || 0} · Прослушано: ${s.plays || 0}`;
+  const sess = p.session;
+  if (sess && (sess.current_artist || sess.current_track)) {
+    curTrack.textContent = `${sess.current_artist || ''} — ${sess.current_track || ''}`.trim();
+    const parts = [];
+    if (sess.player_name) parts.push('Плеер: ' + sess.player_name);
+    if (sess.source) parts.push('Источник: ' + sess.source);
+    if (sess.mood) parts.push('Настроение: ' + sess.mood);
+    curMeta.textContent = parts.join(' · ');
+    if (!document.getElementById('wSeed').value && sess.seed) {
+      document.getElementById('wSeed').value = sess.seed;
+    }
+    if (!document.getElementById('wMood').value && sess.mood) {
+      document.getElementById('wMood').value = sess.mood;
+    }
+    if (sess.player_id) {
+      const sel = document.getElementById('wPlayer');
+      for (let i = 0; i < sel.options.length; i++) {
+        if (sel.options[i].value === sess.player_id) { sel.value = sess.player_id; break; }
+      }
+    }
+  } else {
+    curTrack.textContent = 'Трек ещё не выбран';
+    curMeta.textContent = (p.top_artists && p.top_artists.length)
+      ? 'Любимые: ' + p.top_artists.map(a => a.artist).join(', ')
+      : '';
+  }
+}
+
+function renderWavePlayers() {
+  const sel = document.getElementById('wPlayer');
+  const prev = sel.value;
+  clearChildren(sel);
+  const players = waveState.players || [];
+  if (!players.length) {
+    const opt = document.createElement('option');
+    opt.value = '';
+    opt.textContent = 'Нет доступных плееров MA';
+    sel.appendChild(opt);
+    return;
+  }
+  players.forEach(p => {
+    const opt = document.createElement('option');
+    opt.value = p.player_id;
+    opt.textContent = p.name + (p.available ? '' : ' (недоступен)');
+    sel.appendChild(opt);
+  });
+  if (prev && players.some(p => p.player_id === prev)) sel.value = prev;
+}
+
+function updateWavePills(st) {
+  const maPill = document.getElementById('wMaPill');
+  if (st.ma_status === 'connected') {
+    maPill.textContent = `MA: подключён (${(st.players || []).length} плееров)`;
+    maPill.className = 'status-pill ok';
+  } else if (st.ma_status === 'auth_required' || st.ma_status === 'token_origin_mismatch') {
+    maPill.textContent = 'MA: нужен токен';
+    maPill.className = 'status-pill warn';
+  } else {
+    maPill.textContent = `MA: ${st.ma_status || 'недоступен'}`;
+    maPill.className = 'status-pill err';
+  }
+  const lfmPill = document.getElementById('wLfmPill');
+  if (st.has_lastfm_api_key) {
+    lfmPill.textContent = 'Last.fm: ключ задан';
+    lfmPill.className = 'status-pill ok';
+  } else {
+    lfmPill.textContent = 'Last.fm: локальный режим';
+    lfmPill.className = 'status-pill warn';
+  }
+}
+
+async function waveRefresh() {
+  try {
+    const [st, cfg] = await Promise.all([
+      api('/api/wave/status'),
+      api('/api/wave/settings'),
+    ]);
+    waveState.profiles = st.profiles || [];
+    waveState.players = st.players || [];
+    updateWavePills(st);
+    renderWavePlayers();
+    renderWaveProfiles();
+    renderWaveSelectedProfile();
+    document.getElementById('wCfgMaUrl').value = cfg.ma_url || '';
+    document.getElementById('wCfgMaTokenStatus').textContent = cfg.has_ma_token
+      ? (cfg.ma_token_origin_matches ? '(сохранён)' : '(сброшен: сменился URL)')
+      : '(не задан)';
+    document.getElementById('wCfgLfmStatus').textContent = cfg.has_lastfm_api_key ? '(сохранён)' : '(не задан)';
+    await waveLoadPlaylists();
+  } catch (e) {
+    wToast(e.message, false);
+  }
+}
+
+async function waveLoadPlaylists() {
+  try {
+    const data = await api('/api/wave/playlists?profile=' + encodeURIComponent(waveState.selectedProfile || ''));
+    waveState.playlists = data.playlists || [];
+    const box = document.getElementById('wPlaylistList');
+    clearChildren(box);
+    if (!waveState.playlists.length) {
+      const hint = document.createElement('div');
+      hint.className = 'hint';
+      hint.textContent = 'Пока нет плейлистов для этого профиля';
+      box.appendChild(hint);
+      document.getElementById('wPlaylistItemsBox').style.display = 'none';
+      return;
+    }
+    waveState.playlists.forEach(pl => {
+      const row = document.createElement('div');
+      row.className = 'pl-item' + (pl.id === waveState.selectedPlaylistId ? ' active' : '');
+      const left = document.createElement('div');
+      left.style.cursor = 'pointer';
+      left.style.flex = '1';
+      const title = document.createElement('div');
+      title.style.fontWeight = '600';
+      title.style.fontSize = '13px';
+      title.textContent = pl.name;
+      const meta = document.createElement('div');
+      meta.className = 'pl-meta';
+      meta.textContent = `Треков: ${pl.item_count || 0}`;
+      left.appendChild(title);
+      left.appendChild(meta);
+      left.addEventListener('click', () => waveOpenPlaylist(pl.id, pl.name));
+      const del = document.createElement('button');
+      del.className = 'danger';
+      del.textContent = '×';
+      del.style.padding = '4px 9px';
+      del.addEventListener('click', () => waveDeletePlaylist(pl.id));
+      row.appendChild(left);
+      row.appendChild(del);
+      box.appendChild(row);
+    });
+  } catch (e) {
+    wToast(e.message, false);
+  }
+}
+
+async function waveCreatePlaylist() {
+  const inp = document.getElementById('wNewPlName');
+  const name = inp.value.trim();
+  if (!name) { wToast('Введите название плейлиста', false); return; }
+  try {
+    const pl = await api('/api/wave/playlists', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({profile: waveState.selectedProfile, name})
+    });
+    inp.value = '';
+    waveState.selectedPlaylistId = pl.id;
+    await waveLoadPlaylists();
+    await waveOpenPlaylist(pl.id, pl.name);
+    wToast('Плейлист создан', true);
+  } catch (e) {
+    wToast(e.message, false);
+  }
+}
+
+async function waveDeletePlaylist(id) {
+  try {
+    await api('/api/wave/playlists/' + encodeURIComponent(id), {method: 'DELETE'});
+    if (waveState.selectedPlaylistId === id) {
+      waveState.selectedPlaylistId = null;
+      document.getElementById('wPlaylistItemsBox').style.display = 'none';
+    }
+    await waveLoadPlaylists();
+  } catch (e) {
+    wToast(e.message, false);
+  }
+}
+
+async function waveOpenPlaylist(id, name) {
+  waveState.selectedPlaylistId = id;
+  await waveLoadPlaylists();
+  try {
+    const data = await api('/api/wave/playlists/' + encodeURIComponent(id) + '/items');
+    document.getElementById('wPlaylistItemsBox').style.display = 'block';
+    document.getElementById('wPlaylistItemsTitle').textContent = 'Треки: ' + (name || data.name || '');
+    const box = document.getElementById('wPlaylistItems');
+    clearChildren(box);
+    const items = data.items || [];
+    if (!items.length) {
+      const hint = document.createElement('div');
+      hint.className = 'hint';
+      hint.textContent = 'Плейлист пуст';
+      box.appendChild(hint);
+      return;
+    }
+    items.forEach(it => {
+      const row = document.createElement('div');
+      row.className = 'pl-item';
+      const txt = document.createElement('div');
+      txt.style.fontSize = '13px';
+      txt.textContent = `${it.artist} — ${it.track}`;
+      const del = document.createElement('button');
+      del.className = 'danger';
+      del.textContent = '×';
+      del.style.padding = '3px 8px';
+      del.addEventListener('click', async () => {
+        await api(`/api/wave/playlists/${encodeURIComponent(id)}/items/${encodeURIComponent(it.id)}`, {method: 'DELETE'});
+        await waveOpenPlaylist(id, name);
+        await waveLoadPlaylists();
+      });
+      row.appendChild(txt);
+      row.appendChild(del);
+      box.appendChild(row);
+    });
+  } catch (e) {
+    wToast(e.message, false);
+  }
+}
+
+async function waveAddCurrentToPlaylist() {
+  if (!waveState.selectedPlaylistId) { wToast('Сначала выберите плейлист', false); return; }
+  const p = (waveState.profiles || []).find(x => x.name === waveState.selectedProfile);
+  const sess = p && p.session;
+  if (!sess || !sess.current_artist || !sess.current_track) {
+    wToast('Нет текущего трека для добавления', false);
+    return;
+  }
+  try {
+    await api('/api/wave/playlists/' + encodeURIComponent(waveState.selectedPlaylistId) + '/items', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({artist: sess.current_artist, track: sess.current_track, uri: sess.current_uri || '', source: 'wave'})
+    });
+    wToast('Добавлено в плейлист', true);
+    await waveOpenPlaylist(waveState.selectedPlaylistId);
+  } catch (e) {
+    wToast(e.message, false);
+  }
+}
+
+async function waveStart() {
+  try {
+    const sel = document.getElementById('wPlayer');
+    const res = await api('/api/wave/start', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({
+        profile: waveState.selectedProfile,
+        player_id: sel.value || '',
+        seed: document.getElementById('wSeed').value.trim(),
+        mood: document.getElementById('wMood').value.trim(),
+      })
+    });
+    const pb = res.playback || {};
+    const msg = res.track
+      ? `${res.track.artist} — ${res.track.track}` + (pb.ok ? ' (играет в MA)' : (pb.error ? ` [${pb.error}]` : ''))
+      : (res.error || 'Не удалось выбрать трек');
+    wToast(msg, !!res.ok && pb.ok !== false);
+    await waveRefresh();
+  } catch (e) {
+    wToast(e.message, false);
+  }
+}
+
+async function waveNext() {
+  try {
+    const sel = document.getElementById('wPlayer');
+    const res = await api('/api/wave/next', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({
+        profile: waveState.selectedProfile,
+        player_id: sel.value || '',
+        seed: document.getElementById('wSeed').value.trim(),
+        mood: document.getElementById('wMood').value.trim(),
+        skip_current: true,
+      })
+    });
+    const pb = res.playback || {};
+    const msg = res.track
+      ? `Следующий: ${res.track.artist} — ${res.track.track}` + (pb.ok ? ' (играет в MA)' : (pb.error ? ` [${pb.error}]` : ''))
+      : (res.error || 'Нет следующего трека');
+    wToast(msg, !!res.ok && pb.ok !== false);
+    await waveRefresh();
+  } catch (e) {
+    wToast(e.message, false);
+  }
+}
+
+async function waveFeedback(action) {
+  try {
+    const res = await api('/api/wave/feedback', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({
+        profile: waveState.selectedProfile,
+        action,
+        mood: document.getElementById('wMood').value.trim(),
+      })
+    });
+    wToast(`${action === 'like' ? 'Лайк' : 'Дизлайк'}: ${res.artist} — ${res.track} (вес: ${res.artist_weight})`, true);
+    await waveRefresh();
+  } catch (e) {
+    wToast(e.message, false);
+  }
+}
+
+async function waveSaveSettings() {
+  try {
+    const payload = {
+      ma_url: document.getElementById('wCfgMaUrl').value.trim(),
+    };
+    const tok = document.getElementById('wCfgMaToken').value.trim();
+    const lfm = document.getElementById('wCfgLfmKey').value.trim();
+    if (tok) payload.ma_token = tok;
+    if (lfm) payload.lastfm_api_key = lfm;
+    const res = await api('/api/wave/settings', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify(payload)
+    });
+    document.getElementById('wCfgMaToken').value = '';
+    document.getElementById('wCfgLfmKey').value = '';
+    const extra = res.token_cleared_by_origin ? ' (старый MA Token сброшен из-за смены URL)' : '';
+    wToast('Настройки сохранены' + extra, true);
+    await waveRefresh();
+  } catch (e) {
+    wToast(e.message, false);
+  }
+}
+
+async function waveClearToken() {
+  try {
+    await api('/api/wave/settings', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({clear_ma_token: true})
+    });
+    wToast('MA Token очищен', true);
+    await waveRefresh();
+  } catch (e) {
+    wToast(e.message, false);
+  }
+}
+
+async function waveClearLfm() {
+  try {
+    await api('/api/wave/settings', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({clear_lastfm_api_key: true})
+    });
+    wToast('Last.fm API Key очищен', true);
+    await waveRefresh();
+  } catch (e) {
+    wToast(e.message, false);
+  }
+}
+</script>
+</body>
+</html>
+"""
+
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, format, *args):
+        pass
+
+    def _json(self, code, data):
+        body = json.dumps(data, ensure_ascii=False).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _read_json(self, require_json_ct=False):
+        if require_json_ct:
+            ct = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+            if ct != "application/json":
+                raise ValueError("Требуется Content-Type: application/json")
+        raw_len = self.headers.get("Content-Length") or "0"
+        try:
+            length = int(raw_len)
+        except ValueError:
+            raise ValueError("Некорректный Content-Length")
+        if length < 0 or length > MAX_BODY_BYTES:
+            raise ValueError("Размер запроса превышает 64 KB")
+        if not length:
+            return {}
+        data = json.loads(self.rfile.read(length).decode("utf-8"))
+        if not isinstance(data, dict):
+            raise ValueError("Ожидается JSON-объект")
+        return data
+
+    def _client_ip(self):
+        return (self.client_address[0] if self.client_address else "unknown")
+
+    def _handle_wave_get(self, path, qs):
+        eng = get_wave_engine()
+        if path == "/api/wave/status":
+            profile = (qs.get("profile") or [None])[0]
+            probe = (qs.get("probe") or ["1"])[0] != "0"
+            return self._json(200, eng.get_status(profile=profile, probe_ma=probe))
+        if path == "/api/wave/profiles":
+            return self._json(200, {"profiles": eng.list_profiles()})
+        if path == "/api/wave/settings":
+            return self._json(200, eng.get_public_settings())
+        if path == "/api/wave/recommendations":
+            profile = (qs.get("profile") or ["Дом"])[0]
+            seed = (qs.get("seed") or [""])[0]
+            mood = (qs.get("mood") or [""])[0]
+            raw_lim = (qs.get("limit") or ["10"])[0]
+            lim = int(raw_lim) if raw_lim.isdigit() else 10
+            return self._json(200, eng.recommend_candidates(profile, seed=seed, mood=mood, limit=lim))
+        if path == "/api/wave/playlists":
+            profile = (qs.get("profile") or [None])[0]
+            return self._json(200, {"playlists": eng.list_playlists(profile=profile)})
+        m = re.fullmatch(r"/api/wave/playlists/(\d+)/items", path)
+        if m:
+            pl = eng.get_playlist_items(int(m.group(1)))
+            if pl is None:
+                return self._json(404, {"error": "Плейлист не найден"})
+            return self._json(200, pl)
+        return None
+
+    def _handle_wave_post(self, path):
+        ip = self._client_ip()
+        eng = get_wave_engine()
+        if path == "/api/wave/settings":
+            if not _check_rate_limit(f"settings:{ip}", 10, 60.0):
+                return self._json(429, {"error": "Слишком много запросов настроек"})
+            body = self._read_json(require_json_ct=True)
+            return self._json(200, eng.update_settings(body))
+        if path == "/api/wave/start":
+            if not _check_rate_limit(f"start:{ip}", 30, 60.0):
+                return self._json(429, {"error": "Слишком много запросов запуска"})
+            body = self._read_json(require_json_ct=True)
+            res = eng.start_or_next(
+                profile=body.get("profile") or "Дом",
+                player_id=body.get("player_id") or "",
+                player_name=body.get("player_name") or body.get("query") or "",
+                seed=body.get("seed") or "",
+                mood=body.get("mood") or "",
+                skip_current=False,
+                fallback_ma_next=False,
+            )
+            return self._json(200, res)
+        if path == "/api/wave/next":
+            if not _check_rate_limit(f"start:{ip}", 30, 60.0):
+                return self._json(429, {"error": "Слишком много запросов"})
+            body = self._read_json(require_json_ct=True)
+            res = eng.start_or_next(
+                profile=body.get("profile") or "Дом",
+                player_id=body.get("player_id") or "",
+                player_name=body.get("player_name") or body.get("query") or "",
+                seed=body.get("seed") or "",
+                mood=body.get("mood") or "",
+                skip_current=bool(body.get("skip_current", True)),
+                fallback_ma_next=True,
+            )
+            return self._json(200, res)
+        if path == "/api/wave/feedback":
+            if not _check_rate_limit(f"fb:{ip}", 60, 60.0):
+                return self._json(429, {"error": "Слишком много оценок"})
+            body = self._read_json(require_json_ct=True)
+            res = eng.record_feedback(
+                profile=body.get("profile") or "Дом",
+                action=body.get("action") or "",
+                artist=body.get("artist") or "",
+                track=body.get("track") or "",
+                mood=body.get("mood") or "",
+            )
+            return self._json(200, res)
+        if path == "/api/wave/playlists":
+            body = self._read_json(require_json_ct=True)
+            res = eng.create_playlist(
+                profile=body.get("profile") or "Дом",
+                name=body.get("name") or "",
+                description=body.get("description") or "",
+            )
+            return self._json(201, res)
+        m = re.fullmatch(r"/api/wave/playlists/(\d+)/items", path)
+        if m:
+            body = self._read_json(require_json_ct=True)
+            res = eng.add_playlist_item(
+                playlist_id=int(m.group(1)),
+                artist=body.get("artist") or "",
+                track=body.get("track") or "",
+                uri=body.get("uri") or "",
+                source=body.get("source") or "manual",
+            )
+            return self._json(201, res)
+        return None
+
+    def _handle_wave_delete(self, path):
+        eng = get_wave_engine()
+        m = re.fullmatch(r"/api/wave/playlists/(\d+)", path)
+        if m:
+            ok = eng.delete_playlist(int(m.group(1)))
+            return self._json(200 if ok else 404, {"ok": ok} if ok else {"error": "Плейлист не найден"})
+        m = re.fullmatch(r"/api/wave/playlists/(\d+)/items/(\d+)", path)
+        if m:
+            ok = eng.delete_playlist_item(int(m.group(1)), int(m.group(2)))
+            return self._json(200 if ok else 404, {"ok": ok} if ok else {"error": "Трек не найден"})
+        return None
+
+    def do_GET(self):
+        parsed = urllib.parse.urlparse(self.path)
+        path = parsed.path
+        qs = urllib.parse.parse_qs(parsed.query)
+        if path == "/" or path == "/index.html":
+            body = HTML_PAGE.encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header(
+                "Content-Security-Policy",
+                "default-src 'self'; connect-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src 'self' data:",
+            )
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+
+        if path.startswith("/api/wave/"):
+            if not _is_allowed_host(self.headers.get("Host")):
+                return self._json(421, {"error": "Misdirected Request"})
+            if not _WAVE_SEMAPHORE.acquire(timeout=2.0):
+                return self._json(503, {"error": "Сервер занят"})
+            try:
+                handled = self._handle_wave_get(path, qs)
+                if handled is not None:
+                    return handled
+            except ValueError as exc:
+                return self._json(400, {"error": str(exc)})
+            except Exception as exc:
+                print(f"[wave GET err] {path}: {type(exc).__name__}", flush=True)
+                return self._json(500, {"error": "Внутренняя ошибка волны"})
+            finally:
+                _WAVE_SEMAPHORE.release()
+            return self._json(404, {"error": "Not found"})
+
+        if path == "/api/speakers":
+            return self._json(200, {"speakers": load_speakers(), "providers": get_providers()})
+
+        m = re.match(r"^/api/speakers/([^/]+)/state$", path)
+        if m:
+            s = get_speaker(urllib.parse.unquote(m.group(1)))
+            if not s:
+                return self._json(404, {"error": "Колонка не найдена"})
+            return self._json(200, get_speaker_state(s))
+
+        m = re.match(r"^/api/speakers/([^/]+)/logs$", path)
+        if m:
+            s = get_speaker(urllib.parse.unquote(m.group(1)))
+            if not s:
+                return self._json(404, {"error": "Колонка не найдена"})
+            rc, out, err = ssh_run(s, "tail -n 120 /data/opt/quasar-bridge/service.log 2>/dev/null || echo ''")
+            return self._json(200 if rc == 0 else 500, {"logs": out, "error": err})
+
+        self._json(404, {"error": "Not found"})
+
+    def do_POST(self):
+        path = urllib.parse.urlparse(self.path).path
+        if path.startswith("/api/wave/"):
+            if not _is_allowed_host(self.headers.get("Host")):
+                return self._json(421, {"error": "Misdirected Request"})
+            if not _WAVE_SEMAPHORE.acquire(timeout=2.0):
+                return self._json(503, {"error": "Сервер занят"})
+            try:
+                handled = self._handle_wave_post(path)
+                if handled is not None:
+                    return handled
+            except LookupError as exc:
+                return self._json(404, {"error": str(exc)})
+            except ValueError as exc:
+                return self._json(400, {"error": str(exc)})
+            except Exception as exc:
+                print(f"[wave POST err] {path}: {type(exc).__name__}", flush=True)
+                return self._json(500, {"error": "Внутренняя ошибка волны"})
+            finally:
+                _WAVE_SEMAPHORE.release()
+            return self._json(404, {"error": "Not found"})
+
+        if path == "/api/speakers":
+            body = self._read_json()
+            name = (body.get("name") or "").strip()
+            host = (body.get("host") or "").strip()
+            port = int(body.get("port") or 2222)
+            if not name or not host:
+                return self._json(400, {"error": "Укажите name и host"})
+            sid = re.sub(r"[^a-z0-9]+", "-", f"{host}-{port}").strip("-")
+            speakers = load_speakers()
+            if any(x["id"] == sid for x in speakers):
+                sid = sid + "-" + str(len(speakers) + 1)
+            speakers.append({"id": sid, "name": name, "host": host, "port": port, "user": "root"})
+            save_speakers(speakers)
+            return self._json(200, {"id": sid})
+
+        m = re.match(r"^/api/speakers/([^/]+)/config$", path)
+        if m:
+            s = get_speaker(urllib.parse.unquote(m.group(1)))
+            if not s:
+                return self._json(404, {"error": "Колонка не найдена"})
+            ok, msg = save_speaker_config(s, self._read_json())
+            return self._json(200 if ok else 400, {"ok": ok, "message": msg, "error": None if ok else msg})
+
+        m = re.match(r"^/api/speakers/([^/]+)/action$", path)
+        if m:
+            s = get_speaker(urllib.parse.unquote(m.group(1)))
+            if not s:
+                return self._json(404, {"error": "Колонка не найдена"})
+            action = self._read_json().get("action", "")
+            if action not in ("check-backends", "restart", "start", "stop", "status"):
+                return self._json(400, {"error": "Неизвестное действие"})
+            rc, out, err = ssh_run(s, f"sh /data/opt/quasar-bridge/app/control.sh {action} 2>&1", timeout=30)
+            return self._json(200, {"ok": rc == 0, "output": (out + "\n" + err).strip()})
+
+        self._json(404, {"error": "Not found"})
+
+    def do_DELETE(self):
+        path = urllib.parse.urlparse(self.path).path
+        if path.startswith("/api/wave/"):
+            if not _is_allowed_host(self.headers.get("Host")):
+                return self._json(421, {"error": "Misdirected Request"})
+            if not _WAVE_SEMAPHORE.acquire(timeout=2.0):
+                return self._json(503, {"error": "Сервер занят"})
+            try:
+                handled = self._handle_wave_delete(path)
+                if handled is not None:
+                    return handled
+            except ValueError as exc:
+                return self._json(400, {"error": str(exc)})
+            except Exception as exc:
+                print(f"[wave DELETE err] {path}: {type(exc).__name__}", flush=True)
+                return self._json(500, {"error": "Внутренняя ошибка волны"})
+            finally:
+                _WAVE_SEMAPHORE.release()
+            return self._json(404, {"error": "Not found"})
+        m = re.match(r"^/api/speakers/([^/]+)$", path)
+        if m:
+            sid = urllib.parse.unquote(m.group(1))
+            speakers = [x for x in load_speakers() if x["id"] != sid]
+            save_speakers(speakers)
+            return self._json(200, {"ok": True})
+        self._json(404, {"error": "Not found"})
+
+
+class PanelServer(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+
+if __name__ == "__main__":
+    def _on_term(_signum, _frame):
+        raise SystemExit(0)
+
+    signal.signal(signal.SIGTERM, _on_term)
+    signal.signal(signal.SIGINT, _on_term)
+    port = int(os.environ.get("PORT", "8099"))
+    print(f"Quasar Bridge Panel listening on 0.0.0.0:{port}", flush=True)
+    srv = PanelServer(("0.0.0.0", port), Handler)
+    try:
+        srv.serve_forever()
+    except (KeyboardInterrupt, SystemExit):
+        pass
+    finally:
+        srv.server_close()
+        if _wave_engine is not None:
+            _wave_engine.close()
