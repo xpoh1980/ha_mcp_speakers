@@ -1,6 +1,6 @@
 # HA MCP for Speakers (`ha_mcp_speakers`)
 
-Аддон Home Assistant версии **1.2.1**:
+Аддон Home Assistant версии **1.2.2**:
 - безопасный MCP-прокси (`:8765`) для Яндекс Станций (`quasar-bridge`) с жёстким allowlist доменов и сервисов;
 - веб-панель управления **Quasar Panel** (`:8099`, Home Assistant Ingress);
 - локальный гибридный движок **«Моя волна»** (`wave_engine.py`, SQLite `/data/wave.db`) для семьи (`Виталий`, `Алёна`, `Макс`, `Таня`, `Дом`) с бесплатным подбором похожих треков без ключей (**Deezer Public API + ListenBrainz/MusicBrainz**), опциональным Last.fm API и **Music Assistant 2.11+** (`ws://.../ws`);
